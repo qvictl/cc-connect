@@ -6368,6 +6368,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			lastNarration = ""
 			silentHold = false
 			partialText = ""
+			richSegmentStart = 0
 			cardAnswerText.Reset()
 			lastRichCardUpdate = time.Time{}
 			lastRichCardLen = 0
