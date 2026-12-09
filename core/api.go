@@ -83,9 +83,26 @@ type apiEndpoint struct {
 	cleanup  func() error
 }
 
+// APISocketOptions decide who besides cc-connect's own user may connect to
+// the API socket. The zero value keeps it private (0600).
+type APISocketOptions struct {
+	// Group, when set, owns the socket; cc-connect must be a member.
+	Group string
+	// Mode is the socket's permission; 0 means 0600. Group bits need Group.
+	Mode os.FileMode
+}
+
 // NewAPIServer creates an API server on a private local transport.
 func NewAPIServer(dataDir string) (*APIServer, error) {
-	endpoint, err := listenLocalAPI(dataDir)
+	return NewAPIServerWithOptions(dataDir, APISocketOptions{})
+}
+
+// NewAPIServerWithOptions creates an API server on a local transport opened to
+// opts.Group as opts.Mode says. A socket that cannot be given the requested
+// access is not served: a supervisor that was promised it would only find a
+// socket it cannot open.
+func NewAPIServerWithOptions(dataDir string, opts APISocketOptions) (*APIServer, error) {
+	endpoint, err := listenLocalAPIWithOptions(dataDir, opts)
 	if err != nil {
 		return nil, err
 	}

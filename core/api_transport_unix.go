@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func listenLocalAPI(dataDir string) (apiEndpoint, error) {
+func listenLocalAPIWithOptions(dataDir string, opts APISocketOptions) (apiEndpoint, error) {
 	sockDir := filepath.Join(dataDir, "run")
 	if err := os.MkdirAll(sockDir, 0o755); err != nil {
 		return apiEndpoint{}, fmt.Errorf("create run dir: %w", err)
@@ -56,10 +56,10 @@ func listenLocalAPI(dataDir string) (apiEndpoint, error) {
 		_ = listener.Close()
 		return apiEndpoint{}, fmt.Errorf("stat new API socket: %w", err)
 	}
-	if err := os.Chmod(sockPath, 0o600); err != nil {
+	if err := applyAPISocketAccess(sockPath, opts); err != nil {
 		_ = listener.Close()
 		_ = removeAPISocket(sockPath, info)
-		return apiEndpoint{}, fmt.Errorf("chmod socket: %w", err)
+		return apiEndpoint{}, err
 	}
 	owned = true
 	return apiEndpoint{
