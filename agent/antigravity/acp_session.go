@@ -48,7 +48,8 @@ type agyACPReply struct {
 }
 
 type agyACPPrompt struct {
-	// Resolve the send only from this prompt's own reply, never from a predecessor.
+	// Resolve the send only from this prompt's own reply, never from a predecessor
+	// or session-scoped update, so late RPC rejections still return to the engine queue.
 	handover chan error
 }
 
@@ -61,10 +62,9 @@ func (e *agyACPRPCError) Error() string {
 	return fmt.Sprintf("%d: %s", e.Code, e.Message)
 }
 
-const (
-	agyACPDefaultTurnTimeout = 15 * time.Minute
-	agyACPSettlementTimeout  = 45 * time.Second
-)
+// agyACPCancelSettlementTimeout bounds how long CancelTurn waits for a
+// cancelled prompt to reply before fencing the wedged process.
+const agyACPCancelSettlementTimeout = 45 * time.Second
 
 type agyACPPermission struct {
 	id      json.RawMessage
@@ -307,11 +307,10 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 	}
 	if !midTurn {
 		s.turnSequence++
-		timeout := s.timeout
-		if timeout <= 0 {
-			timeout = agyACPDefaultTurnTimeout
+		s.turnDeadline = time.Time{}
+		if s.timeout > 0 {
+			s.armACPTurnTimeout(s.timeout)
 		}
-		s.armACPTurnTimeout(timeout)
 	}
 	s.stateMu.Unlock()
 	if handover != nil {
@@ -330,6 +329,13 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 		}
 	}
 	return nil
+}
+
+func resolveACPPromptHandover(p *agyACPPrompt, err error) {
+	if p.handover != nil {
+		p.handover <- err
+		p.handover = nil
+	}
 }
 
 // Called with stateMu held. Tightening a deadline never extends the turn.
@@ -354,9 +360,7 @@ func (s *agyACPSession) armACPTurnTimeout(timeout time.Duration) {
 		// the next turn. Flush buffered text and counters before stopping it.
 		s.alive.Store(false)
 		for _, pending := range s.prompts {
-			if pending.handover != nil {
-				pending.handover <- err
-			}
+			resolveACPPromptHandover(pending, err)
 		}
 		clear(s.prompts)
 		s.turnError = err
@@ -419,9 +423,7 @@ func (s *agyACPSession) readACP(cmd *exec.Cmd, stdout io.ReadCloser) {
 		ch <- agyACPReply{err: err}
 	}
 	for _, pending := range s.prompts {
-		if pending.handover != nil {
-			pending.handover <- err
-		}
+		resolveACPPromptHandover(pending, err)
 	}
 	if len(s.prompts) > 0 && s.ctx.Err() == nil {
 		s.turnError = fmt.Errorf("antigravity ACP stream closed before turn completion: %w", err)
@@ -492,7 +494,7 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 		rpcErr = fmt.Errorf("antigravity ACP prompt returned no valid stopReason")
 	}
 	if pending.handover != nil {
-		pending.handover <- rpcErr
+		resolveACPPromptHandover(pending, rpcErr)
 		if rpcErr != nil {
 			// No prior completion can acknowledge this send. A rejected supplement
 			// never replaces the original turn's result, regardless of reply order.
@@ -522,8 +524,6 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 	// finish the engine turn, cancel its permissions, or drain queued input.
 	if len(s.prompts) == 0 {
 		s.finishACPTurn()
-	} else {
-		s.armACPTurnTimeout(agyACPSettlementTimeout)
 	}
 }
 
@@ -532,6 +532,7 @@ func (s *agyACPSession) finishACPTurn() {
 		s.turnTimer.Stop()
 		s.turnTimer = nil
 	}
+	s.turnDeadline = time.Time{}
 	s.flushACPThought()
 	s.flushACPText(core.EventText)
 	if s.turnError != nil {
@@ -930,7 +931,7 @@ func (s *agyACPSession) RespondPermission(id string, result core.PermissionResul
 func (s *agyACPSession) CancelTurn() error {
 	s.stateMu.Lock()
 	if len(s.prompts) > 0 && s.ctx.Err() == nil {
-		s.armACPTurnTimeout(agyACPSettlementTimeout)
+		s.armACPTurnTimeout(agyACPCancelSettlementTimeout)
 	}
 	s.stateMu.Unlock()
 	return s.writeACP(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": s.CurrentSessionID()}})
@@ -944,6 +945,11 @@ func (s *agyACPSession) Close() error {
 	s.stateMu.Lock()
 	if s.turnTimer != nil {
 		s.turnTimer.Stop()
+		s.turnTimer = nil
+	}
+	s.turnDeadline = time.Time{}
+	for _, pending := range s.prompts {
+		resolveACPPromptHandover(pending, context.Canceled)
 	}
 	s.stateMu.Unlock()
 	_ = s.stdin.Close()

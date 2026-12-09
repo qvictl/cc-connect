@@ -19,9 +19,15 @@ type agyMidTurnInputSender interface {
 
 func startAgyACPFixture(t *testing.T) core.AgentSession {
 	t.Helper()
+	return startAgyACPFixtureWithTimeout(t, 0)
+}
+
+func startAgyACPFixtureWithTimeout(t *testing.T, timeout time.Duration) core.AgentSession {
+	t.Helper()
 	a := &Agent{
 		cmd: os.Args[0], cliExtraArgs: []string{"-test.run=^TestAgyACPHelperProcess$", "--"},
 		workDir: t.TempDir(), model: "fixture-model", effort: "high", mode: "default", activeIdx: -1,
+		timeout:   timeout,
 		configEnv: []string{"CC_AGY_ACP_FIXTURE=1"},
 	}
 	s, err := a.StartSession(context.Background(), "")
@@ -354,7 +360,7 @@ func TestAgyACPNumericStringResponse(t *testing.T) {
 	}
 }
 
-func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
+func TestAgyACPCancelAfterStalledSupplementHasBoundedResult(t *testing.T) {
 	s := startAgyACPFixture(t)
 	if err := s.Send("first", "", nil, nil); err != nil {
 		t.Fatal(err)
@@ -362,22 +368,21 @@ func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
 	nextAgyACPEvent(t, s, core.EventToolUse)
 	result := make(chan error, 1)
 	go func() { result <- s.Send("stall-late", "", nil, nil) }()
+
 	acp := s.(*agyACPSession)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		acp.stateMu.Lock()
 		settled := acp.usage.InputTokens == 100
 		if settled {
-			if remaining := time.Until(acp.turnDeadline); remaining <= 0 || remaining > agyACPSettlementTimeout {
-				acp.stateMu.Unlock()
-				t.Fatalf("settled predecessor left unbounded turn: %v", remaining)
+			timer, turnDeadline := acp.turnTimer, acp.turnDeadline
+			acp.stateMu.Unlock()
+			if timer != nil || !turnDeadline.IsZero() {
+				t.Fatalf("settled predecessor armed unexpected turn timeout (timer=%v, deadline=%v)", timer != nil, turnDeadline)
 			}
-			acp.armACPTurnTimeout(time.Millisecond)
-		}
-		acp.stateMu.Unlock()
-		if settled {
 			break
 		}
+		acp.stateMu.Unlock()
 		if time.Now().After(deadline) {
 			t.Fatal("original did not settle")
 		}
@@ -385,12 +390,26 @@ func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
 	}
 	select {
 	case err := <-result:
-		if err == nil || !strings.Contains(err.Error(), "timed out") {
-			t.Fatalf("unexpected send response: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("send stayed blocked")
+		t.Fatalf("stalled send resolved before reply or cancel: %v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
+
+	canceller, ok := s.(interface{ CancelTurn() error })
+	if !ok {
+		t.Fatal("missing cancellation")
+	}
+	if err := canceller.CancelTurn(); err != nil {
+		t.Fatal(err)
+	}
+	acp.stateMu.Lock()
+	remaining := time.Until(acp.turnDeadline)
+	if acp.turnTimer == nil || remaining <= 0 || remaining > agyACPCancelSettlementTimeout {
+		acp.stateMu.Unlock()
+		t.Fatalf("CancelTurn did not arm bounded settlement timer: %v", remaining)
+	}
+	acp.armACPTurnTimeout(time.Millisecond)
+	acp.stateMu.Unlock()
+
 	next := func() core.Event {
 		t.Helper()
 		select {
@@ -409,6 +428,317 @@ func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
 	}
 	if got := next(); got.Type != core.EventResult || !got.Done || got.InputTokens != 100 {
 		t.Fatalf("original result lost: %+v", got)
+	}
+	select {
+	case err := <-result:
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("unexpected send result on timeout: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stalled send stayed blocked after settlement timeout")
+	}
+	if s.Alive() {
+		t.Fatal("timed-out process could emit into another turn")
+	}
+	select {
+	case got := <-s.Events():
+		t.Fatalf("unexpected extra event: %+v", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestAgyACPNoDefaultTurnTimeoutWhenUnconfigured(t *testing.T) {
+	s := startAgyACPFixtureWithTimeout(t, 0)
+	if err := s.Send("first", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+	acp := s.(*agyACPSession)
+	acp.stateMu.Lock()
+	timer := acp.turnTimer
+	deadline := acp.turnDeadline
+	acp.stateMu.Unlock()
+	if timer != nil || !deadline.IsZero() {
+		t.Fatalf("unconfigured timeout armed unexpected turn timer (timer=%v, deadline=%v)", timer != nil, deadline)
+	}
+}
+
+func TestAgyACPHandoverDoesNotTightenTurnDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{name: "unconfigured", timeout: 0},
+		{name: "explicit timeout", timeout: 2 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startAgyACPFixtureWithTimeout(t, tc.timeout)
+			if err := s.Send("many", "", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			nextAgyACPEvent(t, s, core.EventToolUse)
+			sender, ok := s.(agyMidTurnInputSender)
+			if !ok {
+				t.Fatal("missing mid-turn input capability")
+			}
+			sendDone := make(chan error, 1)
+			go func() {
+				sendDone <- sender.SendMidTurn("second", "", nil, nil)
+			}()
+			nextAgyACPEvent(t, s, core.EventToolUse)
+
+			acp := s.(*agyACPSession)
+			acp.stateMu.Lock()
+			timer := acp.turnTimer
+			deadline := acp.turnDeadline
+			inputTokens := acp.usage.InputTokens
+			acp.stateMu.Unlock()
+			if inputTokens != 100 {
+				t.Fatalf("expected predecessor usage to settle (got %d)", inputTokens)
+			}
+			if tc.timeout == 0 {
+				if timer != nil || !deadline.IsZero() {
+					t.Fatalf("handover armed turn timer on unconfigured session (timer=%v, deadline=%v)", timer != nil, deadline)
+				}
+			} else if time.Until(deadline) <= time.Hour {
+				t.Fatalf("handover tightened explicit timeout deadline to %v", time.Until(deadline))
+			}
+
+			if err := sender.SendMidTurn("last", "", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-sendDone:
+				if err != nil {
+					t.Fatalf("mid-turn handover failed: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("SendMidTurn blocked after prompt settled")
+			}
+			if got := nextAgyACPEvent(t, s, core.EventText).Content; got != "THIRD8767" {
+				t.Fatalf("final answer %q", got)
+			}
+			result := nextAgyACPEvent(t, s, core.EventResult)
+			if !result.Done || result.InputTokens != 240 || result.CacheReadInputTokens != 440 || result.OutputTokens != 27 {
+				t.Fatalf("unexpected aggregated result: %+v", result)
+			}
+		})
+	}
+}
+
+func TestAgyACPDelayedRejectAfterPredecessorSettlement(t *testing.T) {
+	s := startAgyACPFixture(t)
+	if err := s.Send("first", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+	sender, ok := s.(agyMidTurnInputSender)
+	if !ok {
+		t.Fatal("missing mid-turn input capability")
+	}
+	if err := sender.SendMidTurn("refuse-delayed", "", nil, nil); err == nil || !strings.Contains(err.Error(), "input rejected") {
+		t.Fatalf("delayed RPC rejection must propagate to caller for queue fallback, got: %v", err)
+	}
+	if got := nextAgyACPEvent(t, s, core.EventText).Content; got != "FIRST8767" {
+		t.Fatalf("original answer %q", got)
+	}
+	if got := nextAgyACPEvent(t, s, core.EventResult); !got.Done || got.InputTokens != 100 {
+		t.Fatalf("original result: %+v", got)
+	}
+}
+
+func TestAgyACPConcurrentRejectDuringPeerUpdateDoesNotPoisonTurn(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+
+	handoverB := make(chan error, 1)
+	handoverC := make(chan error, 1)
+	s.stateMu.Lock()
+	s.prompts["1"] = &agyACPPrompt{}
+	s.prompts["2"] = &agyACPPrompt{handover: handoverB}
+	s.prompts["3"] = &agyACPPrompt{handover: handoverC}
+	s.stateMu.Unlock()
+
+	dispatch := func(v any) {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.dispatchACP(raw)
+	}
+
+	// Frame 1: predecessor A settles with end_turn while B and C remain pending.
+	dispatch(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result": map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": 100, "cachedReadTokens": 200, "outputTokens": 10},
+		},
+	})
+
+	// Frame 2: peer prompt B emits session updates (which carry only sessionId, not prompt id).
+	dispatch(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "unit-session",
+			"update": map[string]any{
+				"sessionUpdate": "agent_thought_chunk",
+				"content":       map[string]any{"type": "text", "text": "B_THOUGHT"},
+			},
+		},
+	})
+	dispatch(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "unit-session",
+			"update": map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content":       map[string]any{"type": "text", "text": "B_ANSWER"},
+			},
+		},
+	})
+	select {
+	case err := <-handoverB:
+		t.Fatalf("peer B settled before its own RPC reply: %v", err)
+	case err := <-handoverC:
+		t.Fatalf("concurrent C acked prematurely during B update: %v", err)
+	default:
+	}
+	if preReject := drainACPEvents(s.events); len(preReject) != 1 || preReject[0].Type != core.EventThinking || preReject[0].Content != "B_THOUGHT" {
+		t.Fatalf("unexpected events before C rejection: %+v", preReject)
+	}
+
+	// Frame 3: concurrent prompt C receives an RPC rejection; only C fails back to the engine queue,
+	// without setting turnError or terminating peer B's accepted turn.
+	dispatch(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"error":   map[string]any{"code": -32603, "message": "input rejected"},
+	})
+	select {
+	case err := <-handoverC:
+		if err == nil || !strings.Contains(err.Error(), "input rejected") {
+			t.Fatalf("expected input rejected for C, got %v", err)
+		}
+	default:
+		t.Fatal("C rejection did not resolve handoverC")
+	}
+	select {
+	case err := <-handoverB:
+		t.Fatalf("peer B settled unexpectedly on C rejection: %v", err)
+	default:
+	}
+	s.stateMu.Lock()
+	turnErr := s.turnError
+	s.stateMu.Unlock()
+	if turnErr != nil {
+		t.Fatalf("rejected mid-turn prompt poisoned session turnError: %v", turnErr)
+	}
+	if afterReject := drainACPEvents(s.events); len(afterReject) != 0 {
+		t.Fatalf("unexpected events emitted on C rejection before B completion: %+v", afterReject)
+	}
+
+	// Frame 4: peer B finishes normally without EventError and preserves combined usage.
+	dispatch(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"result": map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": 40, "cachedReadTokens": 40, "outputTokens": 7},
+		},
+	})
+	select {
+	case err := <-handoverB:
+		if err != nil {
+			t.Fatalf("peer B failed: %v", err)
+		}
+	default:
+		t.Fatal("B completion did not resolve handoverB")
+	}
+	events := drainACPEvents(s.events)
+	var gotText string
+	var gotResult *core.Event
+	for i := range events {
+		ev := events[i]
+		switch ev.Type {
+		case core.EventError:
+			t.Fatalf("unexpected EventError on healthy peer B turn: %+v", ev)
+		case core.EventText:
+			gotText += ev.Content
+		case core.EventResult:
+			gotResult = &events[i]
+		}
+	}
+	if gotText != "B_ANSWER" {
+		t.Fatalf("unexpected output: text=%q", gotText)
+	}
+	if gotResult == nil || !gotResult.Done || gotResult.InputTokens != 140 || gotResult.CacheReadInputTokens != 240 || gotResult.OutputTokens != 17 {
+		t.Fatalf("unexpected result: %+v", gotResult)
+	}
+}
+
+func TestAgyACPExplicitTimeoutEnforcesBoundedResult(t *testing.T) {
+	s := startAgyACPFixtureWithTimeout(t, 2*time.Second)
+	acp := s.(*agyACPSession)
+
+	if err := s.Send("first", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+	sendDone := make(chan error, 1)
+	go func() {
+		sendDone <- s.Send("stall-late", "", nil, nil)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		acp.stateMu.Lock()
+		settled := acp.usage.InputTokens == 100
+		if settled {
+			remaining := time.Until(acp.turnDeadline)
+			if acp.turnTimer == nil || remaining <= 0 || remaining > 2*time.Second {
+				acp.stateMu.Unlock()
+				t.Fatalf("explicit timeout was not armed properly: timer=%v remaining=%v", acp.turnTimer != nil, remaining)
+			}
+			acp.armACPTurnTimeout(time.Millisecond)
+		}
+		acp.stateMu.Unlock()
+		if settled {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("original did not settle")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	next := func() core.Event {
+		t.Helper()
+		select {
+		case got := <-s.Events():
+			return got
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing terminal sequence")
+			return core.Event{}
+		}
+	}
+	if got := next(); got.Type != core.EventText || got.Content != "FIRST8767" {
+		t.Fatalf("original text lost: %+v", got)
+	}
+	if got := next(); got.Type != core.EventError || got.Error == nil || !strings.Contains(got.Error.Error(), "timed out before a terminal response") {
+		t.Fatalf("missing timeout error: %+v", got)
+	}
+	if got := next(); got.Type != core.EventResult || !got.Done || got.InputTokens != 100 {
+		t.Fatalf("original result lost: %+v", got)
+	}
+	select {
+	case err := <-sendDone:
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("unexpected send response: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("send stayed blocked after timeout")
 	}
 	if s.Alive() {
 		t.Fatal("timed-out process could emit into another turn")
@@ -482,10 +812,13 @@ func TestAgyACPHelperProcess(t *testing.T) {
 			}
 		case "session/prompt":
 			text := request.Params.Prompt[0].Text
-			if text == "refuse-late" || text == "stall-late" {
+			if text == "refuse-late" || text == "refuse-delayed" || text == "stall-late" {
 				update(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "FIRST8767"}})
 				end(first, 100, 200, 10)
-				if text == "refuse-late" {
+				if text == "refuse-delayed" {
+					time.Sleep(300 * time.Millisecond)
+				}
+				if text == "refuse-late" || text == "refuse-delayed" {
 					write(map[string]any{"jsonrpc": "2.0", "id": request.ID, "error": map[string]any{"code": -32603, "message": "input rejected"}})
 				}
 			} else if text == "quoted" {
