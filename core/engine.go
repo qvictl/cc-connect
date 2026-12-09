@@ -806,8 +806,8 @@ func (s *interactiveState) isStopped() bool {
 
 func (s *interactiveState) markStopped() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.stopped {
+		s.mu.Unlock()
 		return
 	}
 	s.stopped = true
@@ -815,6 +815,13 @@ func (s *interactiveState) markStopped() {
 		s.stopCh = make(chan struct{})
 	}
 	close(s.stopCh)
+	subagents := s.subagents
+	s.mu.Unlock()
+	// The agent session is going away, and its subagents with it: close
+	// their cards rather than leave them running.
+	if subagents != nil {
+		subagents.interrupt()
+	}
 }
 
 // resolve safely closes the Resolved channel exactly once.
@@ -2569,6 +2576,10 @@ func (e *Engine) Stop() error {
 	if e.observeCancel != nil {
 		e.observeCancel()
 	}
+
+	// Let the subagent card workers close their open cards while the
+	// platforms can still edit them.
+	e.awaitSubagentCards()
 
 	// Stop platforms after cancellation so they can unwind against the closed context.
 	var errs []error
@@ -5797,14 +5808,21 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			// could relay (or worse, respond to) an event that belongs to
 			// the incoming foreground turn. The caller has already set
 			// eventsNeedResync on timeout, so any buffered events will be
-			// drained before the foreground turn reads them.
+			// drained before the foreground turn reads them. A subagent
+			// event is the exception: it belongs to no turn, so it still
+			// goes to its card.
 			select {
 			case <-ctx.Done():
-				slog.Warn("unsolicited reader: event received after cancellation, dropping",
-					"session", sessionKey, "event_type", event.Type)
-				state.mu.Lock()
-				state.eventsNeedResync = true
-				state.mu.Unlock()
+				if event.Type == EventSubagent {
+					// A lost finish would leave its card running.
+					e.handleSubagentEvent(state, event)
+				} else {
+					slog.Warn("unsolicited reader: event received after cancellation, dropping",
+						"session", sessionKey, "event_type", event.Type)
+					state.mu.Lock()
+					state.eventsNeedResync = true
+					state.mu.Unlock()
+				}
 				flushPartial("cancelled")
 				return
 			default:
@@ -13904,28 +13922,6 @@ func (e *Engine) sendRaw(p Platform, replyCtx any, content string) {
 		return
 	}
 	_ = e.sendAlreadyRenderedWithError(p, replyCtx, content)
-}
-
-// drainEvents discards any buffered events from the channel.
-// Called before a new turn to prevent stale events from a previous turn's
-// agent process from being mistaken for the new turn's response.
-func drainEvents(ch <-chan Event) {
-	drained := 0
-	for {
-		select {
-		case _, ok := <-ch:
-			if !ok {
-				// Channel is closed; stop immediately to avoid an infinite loop.
-				return
-			}
-			drained++
-		default:
-			if drained > 0 {
-				slog.Warn("drained stale events from previous turn", "count", drained)
-			}
-			return
-		}
-	}
 }
 
 // replyWithError applies outgoing rate limiting and p.Reply.
