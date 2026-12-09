@@ -64,7 +64,6 @@ func TestAgyOutputParser_PlainTextFallback(t *testing.T) {
 	}
 }
 
-<<<<<<< HEAD
 func TestAgyOutputParser_ClassifiesQuotaExhaustionWithoutConfusingRateLimit(t *testing.T) {
 	const secret = "synthetic-provider-detail"
 	quotaParser := newAgyOutputParser()
