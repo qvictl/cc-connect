@@ -585,6 +585,7 @@ Notes:
 - [Usage Guide](docs/usage.md) — Complete feature documentation
 - [Queue receipt notices](docs/queue-notice.md)
 - [Codex progress messages](docs/codex-commentary.md) - Standalone updates and how to turn them off
+- [Feishu tool progress](docs/feishu-tool-progress.md) — Tool calls and output in progress cards
 - [INSTALL.md](INSTALL.md) — AI-agent-friendly installation guide
 - [config.example.toml](config.example.toml) — Configuration template
 - [CONTRIBUTING.md](CONTRIBUTING.md) — How to report issues and contribute pull requests
