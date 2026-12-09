@@ -3149,6 +3149,7 @@ func (p *reasoningJourneyPlatform) SetCardNavigationHandler(h CardNavigationHand
 	p.navigation = h
 }
 
+<<<<<<< HEAD
 type cujPermissionCardPlatform struct {
 	stubPlatformEngine
 	cards chan *Card
@@ -3244,4 +3245,21 @@ func TestCUJ_C8_RequestBoundPermissionCards(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("stale allow-all must leave the next request available to deny: %v", p.getSent())
+}
+
+func TestCUJ_R2_ReasoningSwitchAndClearKeepLongContext(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	a := &workspaceEffortAgent{levels: []string{"low", "high"}, effort: "low"}
+	e := NewEngine("test", a, []Platform{p}, "", LangEnglish)
+	key := "test:long-context"
+	session := e.sessions.GetOrCreateActive(key)
+	session.SetAgentSessionID("native-long-session", "test")
+	session.AddHistory("user", "LONG_CONTEXT_STILL_AVAILABLE")
+	for _, content := range []string{"/reasoning high", "/reasoning clear", "/history"} {
+		e.ReceiveMessage(p, &Message{SessionKey: key, Content: content, ReplyCtx: "ctx", UserID: "u1"})
+	}
+	sent := strings.Join(p.getSent(), "\n")
+	if !strings.Contains(sent, "Reasoning effort switched to `high`") || !strings.Contains(sent, "not set, using default") || !strings.Contains(sent, "LONG_CONTEXT_STILL_AVAILABLE") {
+		t.Fatalf("user lost context after switching: %s", sent)
+	}
 }

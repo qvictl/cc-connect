@@ -3786,3 +3786,16 @@ func TestGetProjectConfigDetails_BusyAction(t *testing.T) {
 		t.Fatalf("busy_action = %v, want inject", details["busy_action"])
 	}
 }
+
+func TestSaveAgentReasoningEffortCanBeCleared(t *testing.T) {
+	writeTestConfig(t, providerConfigTOML)
+	for _, effort := range []string{"high", ""} {
+		if err := SaveAgentReasoningEffort("demo", effort); err != nil {
+			t.Fatal(err)
+		}
+		cfg := readTestConfig(t)
+		if cfg.Projects[0].Agent.Options["reasoning_effort"] != effort {
+			t.Fatal("effort not persisted")
+		}
+	}
+}

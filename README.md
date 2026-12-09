@@ -587,6 +587,7 @@ Notes:
 - [Codex progress messages](docs/codex-commentary.md) - Standalone updates and how to turn them off
 - [Feishu tool progress](docs/feishu-tool-progress.md) — Tool calls and output in progress cards
 - [Final-answer display mode](docs/final-answer-display.md) — Show only the answer for each turn
+- [Antigravity CLI options](docs/antigravity.md) — Model, reasoning effort, and Orchestrator settings
 - [INSTALL.md](INSTALL.md) — AI-agent-friendly installation guide
 - [config.example.toml](config.example.toml) — Configuration template
 - [CONTRIBUTING.md](CONTRIBUTING.md) — How to report issues and contribute pull requests
