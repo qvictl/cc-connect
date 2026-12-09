@@ -6141,6 +6141,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		foregroundPending = nil
 	}
 	defer clearForegroundPending()
+
+	// commentarySent records that standalone commentary reached the user this turn.
+	commentarySent := false
+
 	var textParts []string
 	var segmentStart int            // index into textParts: text before this has been sent/displayed
 	var silentBoundary int          // index into textParts marking latest hidden tool/thinking boundary
@@ -6468,7 +6472,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			lastRichCardLen = 0
 
 		case EventCommentary:
-			e.relayCommentary(p, replyCtx, event.Content, workspaceDir)
+			if e.relayCommentary(p, replyCtx, event.Content, workspaceDir) {
+				commentarySent = true
+			}
 
 		case EventThinking:
 			if isEllipsisOnly(event.Content) {
@@ -7116,10 +7122,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				stopped := state.stopped
 				silentEmpty := state.silentEmpty
 				state.mu.Unlock()
-				if cancelled || stopped || silentEmpty {
+				if cancelled || stopped || silentEmpty || commentarySent {
 					// User-aborted/cancelled mid-turn with no agent output: stay silent —
 					// the /stop ack already told the user. Reuses the NO_REPLY
 					// silent-delivery path so no "(empty response)" noise is sent.
+					// A turn that already delivered standalone commentary (e.g. a
+					// tool-only turn whose only text was the narration) is not empty.
 					fullResponse = "NO_REPLY"
 				} else {
 					fullResponse = e.i18n.T(MsgEmptyResponse)
@@ -7624,6 +7632,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Reset per-turn state for the next turn
 				msgID = queued.messageID
 				textParts = nil
+				commentarySent = false
 				segmentStart = 0
 				toolCount = 0
 				turnStart = time.Now()
