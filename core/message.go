@@ -497,6 +497,7 @@ const (
 	EventModelSwitch       EventType = "model_switch"       // agent CLI moved the turn to another model on its own (see ModelSwitch)
 	EventSubagent          EventType = "subagent"           // a subagent started, made progress or finished (see Event.Subagent)
 	EventCompact           EventType = "compact"            // agent compacted its context; not the end of the turn (details in Metadata)
+	EventGoal              EventType = "goal"               // native persisted goal changed
 )
 
 // ModelSwitch describes a model change the agent CLI made without being asked
@@ -572,6 +573,7 @@ const (
 
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {
+	Goal                     *Goal // EventGoal; nil means cleared
 	Type                     EventType
 	Content                  string
 	ToolName                 string         // populated for EventToolUse, EventPermissionRequest
