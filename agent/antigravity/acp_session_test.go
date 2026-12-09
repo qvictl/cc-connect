@@ -4,15 +4,23 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	cloudweb "github.com/chenhg5/cc-connect/platform/cloud-web"
+	"github.com/gorilla/websocket"
 )
 
 type agyMidTurnInputSender interface {
@@ -21,9 +29,15 @@ type agyMidTurnInputSender interface {
 
 func startAgyACPFixture(t *testing.T) core.AgentSession {
 	t.Helper()
+	return startAgyACPFixtureWithTimeout(t, 0)
+}
+
+func startAgyACPFixtureWithTimeout(t *testing.T, timeout time.Duration) core.AgentSession {
+	t.Helper()
 	a := &Agent{
 		cmd: os.Args[0], cliExtraArgs: []string{"-test.run=^TestAgyACPHelperProcess$", "--"},
 		workDir: t.TempDir(), model: "fixture-model", effort: "high", mode: "default", activeIdx: -1,
+		timeout:   timeout,
 		configEnv: []string{"CC_AGY_ACP_FIXTURE=1"},
 	}
 	s, err := a.StartSession(context.Background(), "")
@@ -406,7 +420,7 @@ func TestAgyACPNumericStringResponse(t *testing.T) {
 	}
 }
 
-func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
+func TestAgyACPCancelAfterStalledSupplementHasBoundedResult(t *testing.T) {
 	s := startAgyACPFixture(t)
 	if err := s.Send("first", "", nil, nil); err != nil {
 		t.Fatal(err)
@@ -420,16 +434,14 @@ func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
 		acp.stateMu.Lock()
 		settled := acp.usage.InputTokens == 100
 		if settled {
-			if remaining := time.Until(acp.turnDeadline); remaining <= 0 || remaining > agyACPSettlementTimeout {
-				acp.stateMu.Unlock()
-				t.Fatalf("settled predecessor left unbounded turn: %v", remaining)
+			timer, turnDeadline := acp.turnTimer, acp.turnDeadline
+			acp.stateMu.Unlock()
+			if timer != nil || !turnDeadline.IsZero() {
+				t.Fatalf("settled predecessor armed unexpected turn timeout (timer=%v, deadline=%v)", timer != nil, turnDeadline)
 			}
-			acp.armACPTurnTimeout(time.Millisecond)
-		}
-		acp.stateMu.Unlock()
-		if settled {
 			break
 		}
+		acp.stateMu.Unlock()
 		if time.Now().After(deadline) {
 			t.Fatal("original did not settle")
 		}
@@ -437,12 +449,24 @@ func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
 	}
 	select {
 	case err := <-result:
-		if err == nil || !strings.Contains(err.Error(), "timed out") {
-			t.Fatalf("unexpected send response: %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("send stayed blocked")
+		t.Fatalf("stalled send resolved before reply or cancel: %v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
+	canceller, ok := s.(interface{ CancelTurn() error })
+	if !ok {
+		t.Fatal("missing cancellation")
+	}
+	if err := canceller.CancelTurn(); err != nil {
+		t.Fatal(err)
+	}
+	acp.stateMu.Lock()
+	remaining := time.Until(acp.turnDeadline)
+	if acp.turnTimer == nil || remaining <= 0 || remaining > agyACPCancelSettlementTimeout {
+		acp.stateMu.Unlock()
+		t.Fatalf("CancelTurn did not arm bounded settlement timer: %v", remaining)
+	}
+	acp.armACPTurnTimeout(time.Millisecond)
+	acp.stateMu.Unlock()
 	next := func() core.Event {
 		t.Helper()
 		select {
@@ -462,6 +486,14 @@ func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
 	if got := next(); got.Type != core.EventResult || !got.Done || got.InputTokens != 100 {
 		t.Fatalf("original result lost: %+v", got)
 	}
+	select {
+	case err := <-result:
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("unexpected send result on timeout: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stalled send stayed blocked after settlement timeout")
+	}
 	if s.Alive() {
 		t.Fatal("timed-out process could emit into another turn")
 	}
@@ -469,6 +501,206 @@ func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
 	case got := <-s.Events():
 		t.Fatalf("unexpected extra event: %+v", got)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestAgyACPNoDefaultTurnTimeoutWhenUnconfigured(t *testing.T) {
+	s := startAgyACPFixture(t)
+	if err := s.Send("first", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+	acp := s.(*agyACPSession)
+	acp.stateMu.Lock()
+	hasTimer, deadline := acp.turnTimer != nil, acp.turnDeadline
+	acp.stateMu.Unlock()
+	if hasTimer || !deadline.IsZero() {
+		t.Fatalf("unconfigured timeout armed unexpected turn timer (timer=%v, deadline=%v)", hasTimer, deadline)
+	}
+}
+
+func TestAgyACPHandoverDoesNotTightenTurnDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{name: "unconfigured", timeout: 0},
+		{name: "explicit_timeout", timeout: 10 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startAgyACPFixtureWithTimeout(t, tc.timeout)
+			if err := s.Send("first", "", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			nextAgyACPEvent(t, s, core.EventToolUse)
+			acp := s.(*agyACPSession)
+			acp.stateMu.Lock()
+			initialDeadline := acp.turnDeadline
+			acp.stateMu.Unlock()
+
+			asyncSender, ok := s.(core.AsyncMidTurnInputSender)
+			if !ok {
+				t.Fatal("missing AsyncMidTurnInputSender capability")
+			}
+			done, err := asyncSender.StartMidTurn(context.Background(), "SECOND8767", "", nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			nextAgyACPEvent(t, s, core.EventResult)
+
+			acp.stateMu.Lock()
+			afterTimer, afterDeadline := acp.turnTimer, acp.turnDeadline
+			acp.stateMu.Unlock()
+			if tc.timeout == 0 && (!initialDeadline.IsZero() || !afterDeadline.IsZero() || afterTimer != nil) {
+				t.Fatalf("unconfigured turn armed deadline across handover: before=%v after=%v timer=%v", initialDeadline, afterDeadline, afterTimer != nil)
+			}
+			if tc.timeout > 0 && time.Until(initialDeadline) <= agyACPCancelSettlementTimeout {
+				t.Fatalf("expected initial deadline > settlement timeout, got %v", time.Until(initialDeadline))
+			}
+		})
+	}
+}
+
+func TestAgyACPExplicitTimeoutEnforcesBoundedResult(t *testing.T) {
+	s := startAgyACPFixtureWithTimeout(t, 150*time.Millisecond)
+	if err := s.Send("first", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	next := func() core.Event {
+		t.Helper()
+		select {
+		case got := <-s.Events():
+			return got
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for bounded timeout event")
+			return core.Event{}
+		}
+	}
+	var gotErr, gotRes bool
+	for !(gotErr && gotRes) {
+		ev := next()
+		switch ev.Type {
+		case core.EventError:
+			gotErr = true
+			if ev.Error == nil || !strings.Contains(ev.Error.Error(), "timed out") {
+				t.Fatalf("unexpected error event: %+v", ev)
+			}
+		case core.EventResult:
+			gotRes = true
+		}
+	}
+	if s.Alive() {
+		t.Fatal("timed-out session stayed alive")
+	}
+}
+
+func TestAgyACPDelayedRejectAfterPredecessorSettlement(t *testing.T) {
+	s := startAgyACPFixture(t)
+	if err := s.Send("first", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+	asyncSender, ok := s.(core.AsyncMidTurnInputSender)
+	if !ok {
+		t.Fatal("missing AsyncMidTurnInputSender capability")
+	}
+	done, err := asyncSender.StartMidTurn(context.Background(), "refuse-delayed", "", nil, nil)
+	if err != nil {
+		t.Fatalf("StartMidTurn failed synchronously: %v", err)
+	}
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for delayed reject")
+	}
+	if err == nil || !strings.Contains(err.Error(), "input rejected") {
+		t.Fatalf("expected input rejected error after predecessor settlement, got %v", err)
+	}
+	var gotText string
+	var gotErr error
+	var gotResult bool
+	for !gotResult {
+		ev := nextAgyACPEventAny(t, s)
+		switch ev.Type {
+		case core.EventText:
+			gotText += ev.Content
+		case core.EventError:
+			gotErr = ev.Error
+		case core.EventResult:
+			gotResult = true
+		}
+	}
+	if gotText != "FIRST8767" {
+		t.Fatalf("gotText = %q, want FIRST8767", gotText)
+	}
+	if gotErr != nil {
+		t.Fatalf("unexpected EventError on original turn: %v", gotErr)
+	}
+}
+
+func TestAgyACPConcurrentRejectDuringPeerUpdateDoesNotPoisonTurn(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+
+	handoverAccepted := make(chan error, 1)
+	handoverRejected := make(chan error, 1)
+	s.stateMu.Lock()
+	s.prompts["1"] = &agyACPPrompt{}
+	s.prompts["2"] = &agyACPPrompt{handover: handoverAccepted}
+	s.prompts["3"] = &agyACPPrompt{handover: handoverRejected}
+	s.stateMu.Unlock()
+
+	updateRaw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "unit-session",
+			"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "peer update"}},
+		},
+	})
+	s.dispatchACP(updateRaw)
+
+	select {
+	case err := <-handoverRejected:
+		t.Fatalf("session/update resolved prompt 3 prematurely: %v", err)
+	default:
+	}
+
+	rejectRaw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"error":   map[string]any{"code": -32603, "message": "input rejected"},
+	})
+	s.dispatchACP(rejectRaw)
+
+	if err := <-handoverRejected; err == nil || !strings.Contains(err.Error(), "input rejected") {
+		t.Fatalf("prompt 3 reject = %v", err)
+	}
+
+	okRaw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result":  map[string]any{"stopReason": "end_turn"},
+	})
+	s.dispatchACP(okRaw)
+	acceptRaw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"result":  map[string]any{"stopReason": "end_turn"},
+	})
+	s.dispatchACP(acceptRaw)
+
+	if err := <-handoverAccepted; err != nil {
+		t.Fatalf("prompt 2 accepted handover failed: %v", err)
+	}
+	events := drainACPEvents(s.events)
+	for _, ev := range events {
+		if ev.Type == core.EventError {
+			t.Fatalf("unexpected EventError poisoned healthy turn: %+v", ev)
+		}
 	}
 }
 
@@ -512,7 +744,12 @@ func TestAgyACPHelperProcess(t *testing.T) {
 		}
 	}
 	encoder := json.NewEncoder(os.Stdout)
-	write := func(v any) { _ = encoder.Encode(v) }
+	var writeMu sync.Mutex
+	write := func(v any) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = encoder.Encode(v)
+	}
 	respond := func(id json.RawMessage, result any) {
 		write(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
 	}
@@ -524,7 +761,8 @@ func TestAgyACPHelperProcess(t *testing.T) {
 	}
 	var first, current json.RawMessage
 	waitPermission := false
-	many, reverse := false, false
+	approveFlood := false
+	many, reverse, cancelCurrent := false, false, false
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
 		var request struct {
@@ -572,12 +810,56 @@ func TestAgyACPHelperProcess(t *testing.T) {
 			}
 		case "session/prompt":
 			text := request.Params.Prompt[0].Text
-			if text == "refuse-late" || text == "stall-late" {
+			if text == "natural-rollover-turn1" {
+				reqID := append(json.RawMessage(nil), request.ID...)
+				update(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tool-1", "name": "run_command", "title": "sleep", "status": "in_progress"})
+				go func() {
+					for {
+						if _, err := os.Stat("finish_turn1"); err == nil {
+							update(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "ROLLOVER_TURN1_OK"}})
+							end(reqID, 100, 200, 10)
+							return
+						}
+						time.Sleep(2 * time.Millisecond)
+					}
+				}()
+				continue
+			} else if text == "natural-rollover-turn2" {
+				reqID := append(json.RawMessage(nil), request.ID...)
+				update(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tool-turn2", "name": "turn2_tool", "title": "turn2_tool", "status": "in_progress"})
+				go func() {
+					for {
+						if _, err := os.Stat("finish_turn2"); err == nil {
+							update(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "ROLLOVER_TURN2_OK"}})
+							end(reqID, 40, 40, 7)
+							return
+						}
+						time.Sleep(2 * time.Millisecond)
+					}
+				}()
+				continue
+			} else if text == "refuse-late" || text == "refuse-delayed" || text == "stall-late" {
 				update(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "FIRST8767"}})
 				end(first, 100, 200, 10)
+				if text == "refuse-delayed" {
+					go func(reqID json.RawMessage) {
+						time.Sleep(300 * time.Millisecond)
+						write(map[string]any{"jsonrpc": "2.0", "id": reqID, "error": map[string]any{"code": -32603, "message": "input rejected"}})
+					}(append(json.RawMessage(nil), request.ID...))
+				}
 				if text == "refuse-late" {
 					write(map[string]any{"jsonrpc": "2.0", "id": request.ID, "error": map[string]any{"code": -32603, "message": "input rejected"}})
 				}
+			} else if text == "handover-permission" {
+				current = request.ID
+				update(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "FIRST8767"}})
+				end(first, 100, 200, 10)
+				write(map[string]any{"jsonrpc": "2.0", "id": "permission-handover", "method": "session/request_permission", "params": map[string]any{"sessionId": "fixture-session", "toolCall": map[string]any{"name": "run_command", "title": "deploy", "rawInput": map[string]any{"CommandLine": "echo approved"}}, "options": []any{map[string]any{"optionId": "yes", "kind": "allow_once"}, map[string]any{"optionId": "no", "kind": "reject_once"}}}})
+			} else if text == "stall-cancelable" {
+				current = request.ID
+				cancelCurrent = true
+				update(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "FIRST8767"}})
+				end(first, 100, 200, 10)
 			} else if text == "quoted" {
 				id, _ := json.Marshal(string(request.ID))
 				end(id, 1, 2, 3)
@@ -592,6 +874,42 @@ func TestAgyACPHelperProcess(t *testing.T) {
 				first = request.ID
 				many, reverse = text == "many", text == "reverse"
 				update(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tool-1", "name": "run_command", "title": "sleep", "status": "in_progress"})
+				if text == "flood-inbound-requests-keep-stdout-open" {
+					pad := strings.Repeat("a", 1500)
+					for i := 0; i < 160; i++ {
+						write(map[string]any{"jsonrpc": "2.0", "id": fmt.Sprintf("flood-%04d-%s", i, pad), "method": "fs/read_text_file", "params": map[string]any{"path": "/tmp/x"}})
+					}
+					select {}
+				}
+				if text == "block-stdin-keep-stdout-open" {
+					select {}
+				}
+				if text == "approve-all-flood-events-block-stdin" {
+					first = request.ID
+					waitPermission = true
+					approveFlood = true
+					write(map[string]any{"jsonrpc": "2.0", "id": "permission-approve-1", "method": "session/request_permission", "params": map[string]any{"sessionId": "fixture-session", "toolCall": map[string]any{"name": "run_command", "title": "allow all test", "rawInput": map[string]any{"CommandLine": "allow all test"}}, "options": []any{map[string]any{"optionId": "yes", "kind": "allow_once"}, map[string]any{"optionId": "no", "kind": "reject_once"}}}})
+					continue
+				}
+				if text == "inbound-requests-then-close-stdout" {
+					write(map[string]any{"jsonrpc": "2.0", "id": "srv-unsup-1", "method": "fs/read_text_file", "params": map[string]any{"path": "/tmp/x"}})
+					write(map[string]any{"jsonrpc": "2.0", "id": "srv-perm-foreign", "method": "session/request_permission", "params": map[string]any{"sessionId": "foreign-session", "toolCall": map[string]any{"name": "run_command"}, "options": []any{map[string]any{"optionId": "no", "kind": "reject_once"}}}})
+					time.Sleep(300 * time.Millisecond)
+					_ = os.Stdout.Close()
+					time.Sleep(30 * time.Second)
+					os.Exit(0)
+				}
+				if text == "block-stdin-then-close-stdout" {
+					time.Sleep(150 * time.Millisecond)
+					_ = os.Stdout.Close()
+					time.Sleep(30 * time.Second)
+					os.Exit(0)
+				}
+				if text == "close-stdout-stay-alive" {
+					_ = os.Stdout.Close()
+					time.Sleep(30 * time.Second)
+					os.Exit(0)
+				}
 				if text == "eof" {
 					os.Exit(0)
 				}
@@ -627,11 +945,32 @@ func TestAgyACPHelperProcess(t *testing.T) {
 				}
 			}
 		case "":
-			if string(request.ID) == `"permission-1"` {
+			if string(request.ID) == `"permission-approve-1"` && approveFlood {
+				write(map[string]any{"jsonrpc": "2.0", "id": "permission-approve-2", "method": "session/request_permission", "params": map[string]any{"sessionId": "fixture-session", "toolCall": map[string]any{"name": "run_command", "title": "flood wedge", "rawInput": map[string]any{"CommandLine": "flood wedge"}}, "options": []any{map[string]any{"optionId": "yes", "kind": "allow_once"}, map[string]any{"optionId": "no", "kind": "reject_once"}}}})
+				go func() {
+					for i := 0; i < 80; i++ {
+						update(map[string]any{"sessionUpdate": "tool_call", "toolCallId": fmt.Sprintf("flood-evt-%d", i), "name": "run_command", "status": "in_progress"})
+					}
+				}()
+			} else if string(request.ID) == `"permission-approve-2"` && approveFlood {
+				// Leave stdout open without completing.
+			} else if string(request.ID) == `"permission-1"` {
 				end(first, 100, 200, 10)
+			} else if string(request.ID) == `"permission-handover"` {
+				update(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "APPROVED8767"}})
+				end(current, 40, 40, 7)
+				first = nil
+				current = nil
 			}
 		case "session/cancel":
-			end(first, 100, 200, 10)
+			if cancelCurrent && len(current) > 0 {
+				respond(current, map[string]any{"stopReason": "cancelled", "usage": map[string]any{"inputTokens": 5, "cachedReadTokens": 0, "outputTokens": 0}})
+				first = nil
+				current = nil
+				cancelCurrent = false
+			} else {
+				end(first, 100, 200, 10)
+			}
 		default:
 			write(map[string]any{"jsonrpc": "2.0", "id": request.ID, "error": map[string]any{"code": -32601, "message": "Method not found"}})
 		}
@@ -656,7 +995,10 @@ func drainACPEvents(ch <-chan core.Event) []core.Event {
 	var out []core.Event
 	for {
 		select {
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				return out
+			}
 			out = append(out, ev)
 		default:
 			return out
@@ -1161,5 +1503,2128 @@ func TestAgyACPTurnErrorClassifiesQuotaExhaustion(t *testing.T) {
 	ev := <-s.events
 	if ev.Type != core.EventError || ev.Metadata["quota_exhausted"] != true || ev.Error.Error() != "quota exhausted" || strings.Contains(ev.Error.Error(), secret) {
 		t.Fatalf("expected sanitized quota_exhausted metadata event, got %+v", ev)
+	}
+}
+
+type trackingAgyAgent struct {
+	*Agent
+	mu      sync.Mutex
+	session *agyACPSession
+	wrap    func(*agyACPSession) core.AgentSession
+}
+
+func (a *trackingAgyAgent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	s, err := a.Agent.StartSession(ctx, sessionID)
+	if err == nil {
+		if acp, ok := s.(*agyACPSession); ok {
+			a.mu.Lock()
+			a.session = acp
+			wrap := a.wrap
+			a.mu.Unlock()
+			if wrap != nil {
+				return wrap(acp), nil
+			}
+		}
+	}
+	return s, err
+}
+
+func (a *trackingAgyAgent) activeSession() *agyACPSession {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.session
+}
+
+type agyCloudWebHarness struct {
+	engine     *core.Engine
+	agent      *trackingAgyAgent
+	conns      *atomic.Int32
+	sessionKey string
+	send       func(any)
+	stopAsync  func()
+	waitReply  func(substr string, timeout time.Duration) string
+	replies    func() []string
+}
+
+func startAgyCloudWebHarness(t *testing.T) *agyCloudWebHarness {
+	return startAgyCloudWebHarnessWithWrap(t, nil)
+}
+
+func startAgyCloudWebHarnessWithWrap(t *testing.T, wrap func(*agyACPSession) core.AgentSession) *agyCloudWebHarness {
+	t.Helper()
+	var writeMu sync.Mutex
+	var activeConn *websocket.Conn
+	var connCount atomic.Int32
+	outbound := make(chan map[string]any, 128)
+	wsReady := make(chan struct{})
+	var readyOnce sync.Once
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		connCount.Add(1)
+
+		_, regRaw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var reg map[string]any
+		if json.Unmarshal(regRaw, &reg) != nil || reg["type"] != "register" {
+			return
+		}
+		writeMu.Lock()
+		activeConn = conn
+		err = conn.WriteJSON(map[string]any{
+			"type":         "register_ack",
+			"ok":           true,
+			"capabilities": []string{"text", "reconstruct_reply"},
+		})
+		writeMu.Unlock()
+		if err != nil {
+			return
+		}
+		readyOnce.Do(func() { close(wsReady) })
+
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(raw, &msg) == nil {
+				outbound <- msg
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	p, err := cloudweb.New(map[string]any{
+		"token":     "test-token",
+		"transport": "websocket",
+		"ws_url":    wsURL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &trackingAgyAgent{
+		Agent: &Agent{
+			cmd:          os.Args[0],
+			cliExtraArgs: []string{"-test.run=^TestAgyACPHelperProcess$", "--"},
+			workDir:      t.TempDir(),
+			model:        "fixture-model",
+			effort:       "high",
+			mode:         "default",
+			activeIdx:    -1,
+			configEnv:    []string{"CC_AGY_ACP_FIXTURE=1"},
+		},
+		wrap: wrap,
+	}
+	e := core.NewEngine("acp-cloudweb-test", ag, []core.Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), core.LangEnglish)
+	e.SetStreamPreviewCfg(core.StreamPreviewCfg{Enabled: false})
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.Stop() })
+
+	select {
+	case <-wsReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cloud-web websocket did not become ready")
+	}
+
+	var seenMu sync.Mutex
+	var seenReplies []string
+	waitReply := func(substr string, timeout time.Duration) string {
+		t.Helper()
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		for {
+			seenMu.Lock()
+			for _, content := range seenReplies {
+				if strings.Contains(content, substr) {
+					seenMu.Unlock()
+					return content
+				}
+			}
+			seenMu.Unlock()
+			select {
+			case msg := <-outbound:
+				if msg["type"] == "reply" {
+					if content, ok := msg["content"].(string); ok {
+						seenMu.Lock()
+						seenReplies = append(seenReplies, content)
+						seenMu.Unlock()
+						if strings.Contains(content, substr) {
+							return content
+						}
+					}
+				}
+			case <-deadline.C:
+				seenMu.Lock()
+				snapshot := append([]string(nil), seenReplies...)
+				seenMu.Unlock()
+				t.Fatalf("timed out waiting for reply containing %q; seen replies=%v", substr, snapshot)
+				return ""
+			}
+		}
+	}
+
+	const sessionKey = "cloud_web:chat1:user1"
+	var msgSeq atomic.Int64
+	send := func(payload any) {
+		t.Helper()
+		if frame, ok := payload.(map[string]any); ok {
+			if _, exists := frame["session_key"]; !exists {
+				frame["session_key"] = sessionKey
+			}
+			if frame["type"] == "message" {
+				if _, exists := frame["msg_id"]; !exists {
+					frame["msg_id"] = fmt.Sprintf("ws-msg-%d", msgSeq.Add(1))
+				}
+				if _, exists := frame["user_id"]; !exists {
+					frame["user_id"] = "user1"
+				}
+				if _, exists := frame["reply_ctx"]; !exists {
+					frame["reply_ctx"] = "turn-ctx"
+				}
+			}
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if activeConn == nil {
+			t.Fatal("missing active websocket connection")
+		}
+		if err := activeConn.WriteJSON(payload); err != nil {
+			t.Fatalf("ws WriteJSON failed: %v", err)
+		}
+	}
+	stopAsync := func() {
+		t.Helper()
+		reconstructor, ok := p.(interface{ ReconstructReplyCtx(string) (any, error) })
+		if !ok {
+			t.Fatalf("cloudweb platform does not implement ReconstructReplyCtx")
+		}
+		rc, err := reconstructor.ReconstructReplyCtx(sessionKey)
+		if err != nil {
+			t.Fatalf("ReconstructReplyCtx: %v", err)
+		}
+		go e.ReceiveMessage(p, &core.Message{
+			SessionKey: sessionKey,
+			Platform:   "cloud_web",
+			UserID:     "user1",
+			Content:    "/stop",
+			ReplyCtx:   rc,
+		})
+	}
+
+	return &agyCloudWebHarness{
+		engine:     e,
+		agent:      ag,
+		conns:      &connCount,
+		sessionKey: sessionKey,
+		send:       send,
+		stopAsync:  stopAsync,
+		waitReply:  waitReply,
+		replies: func() []string {
+			seenMu.Lock()
+			defer seenMu.Unlock()
+			return append([]string(nil), seenReplies...)
+		},
+	}
+}
+
+func waitActiveAgyACPSession(t *testing.T, ag *trackingAgyAgent, wantPrompts int, timeout time.Duration) *agyACPSession {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if acp := ag.activeSession(); acp != nil {
+			acp.stateMu.Lock()
+			n := len(acp.prompts)
+			ready := acp.ready
+			acp.stateMu.Unlock()
+			if ready && (wantPrompts < 0 || n == wantPrompts) {
+				return acp
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for active ACP session (wantPrompts=%d)", wantPrompts)
+	return nil
+}
+
+func TestAgyACPCloudWebSameConnPsHandoverPermissionApproval(t *testing.T) {
+	for _, approveMode := range []string{"text_allow", "card_action_perm_allow"} {
+		t.Run(approveMode, func(t *testing.T) {
+			h := startAgyCloudWebHarness(t)
+
+			h.send(map[string]any{"type": "message", "content": "first"})
+			h.waitReply("run_command", 5*time.Second)
+
+			h.send(map[string]any{"type": "message", "content": "/ps handover-permission"})
+			h.waitReply("echo approved", 5*time.Second)
+
+			if approveMode == "text_allow" {
+				h.send(map[string]any{"type": "message", "content": "allow"})
+			} else {
+				h.send(map[string]any{
+					"type":        "card_action",
+					"session_key": h.sessionKey,
+					"action":      "perm:allow",
+					"reply_ctx":   "turn-ctx",
+				})
+			}
+
+			h.waitReply("APPROVED8767", 5*time.Second)
+			if got := h.conns.Load(); got != 1 {
+				t.Fatalf("ws connections = %d, want 1", got)
+			}
+			for _, r := range h.replies() {
+				if strings.Contains(r, "timed out") {
+					t.Fatalf("unexpected timeout reply: %q", r)
+				}
+			}
+
+			h.send(map[string]any{"type": "message", "content": "alive"})
+			h.waitReply("ALIVE8767", 5*time.Second)
+		})
+	}
+}
+
+func TestAgyACPCloudWebSameConnPsStalledHandoverCanStop(t *testing.T) {
+	t.Run("cancelable", func(t *testing.T) {
+		h := startAgyCloudWebHarness(t)
+
+		h.send(map[string]any{"type": "message", "content": "first"})
+		acp := waitActiveAgyACPSession(t, h.agent, 1, 5*time.Second)
+		h.waitReply("run_command", 5*time.Second)
+
+		h.send(map[string]any{"type": "message", "content": "/ps stall-cancelable"})
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			acp.stateMu.Lock()
+			settled := acp.usage.InputTokens == 100 && len(acp.prompts) == 1 && acp.turnTimer == nil && acp.turnDeadline.IsZero()
+			acp.stateMu.Unlock()
+			if settled {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		acp.stateMu.Lock()
+		if acp.usage.InputTokens != 100 || acp.turnTimer != nil || !acp.turnDeadline.IsZero() {
+			acp.stateMu.Unlock()
+			t.Fatalf("predecessor did not settle cleanly without turn timer")
+		}
+		acp.stateMu.Unlock()
+
+		h.send(map[string]any{"type": "message", "content": "/stop"})
+		h.waitReply("Execution stopped", 5*time.Second)
+
+		h.send(map[string]any{"type": "message", "content": "alive"})
+		h.waitReply("ALIVE8767", 5*time.Second)
+		if got := h.conns.Load(); got != 1 {
+			t.Fatalf("ws connections = %d, want 1", got)
+		}
+	})
+
+	t.Run("wedged_timeout", func(t *testing.T) {
+		origTimeout := agyACPCancelSettlementTimeout
+		agyACPCancelSettlementTimeout = 150 * time.Millisecond
+		t.Cleanup(func() { agyACPCancelSettlementTimeout = origTimeout })
+
+		h := startAgyCloudWebHarness(t)
+
+		h.send(map[string]any{"type": "message", "content": "first"})
+		acp := waitActiveAgyACPSession(t, h.agent, 1, 5*time.Second)
+		h.waitReply("run_command", 5*time.Second)
+
+		h.send(map[string]any{"type": "message", "content": "/ps stall-late"})
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			acp.stateMu.Lock()
+			settled := acp.usage.InputTokens == 100 && len(acp.prompts) == 1 && acp.turnTimer == nil && acp.turnDeadline.IsZero()
+			acp.stateMu.Unlock()
+			if settled {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		h.send(map[string]any{"type": "message", "content": "/stop"})
+		h.waitReply("Execution stopped", 5*time.Second)
+
+		time.Sleep(300 * time.Millisecond)
+		if acp.Alive() {
+			t.Fatal("wedged ACP session stayed alive past CancelTurn settlement timeout")
+		}
+		for _, r := range h.replies() {
+			if strings.Contains(r, "added to current task") || strings.Contains(r, "Failed to send message") {
+				t.Fatalf("stopped stalled /ps must not emit delayed notice: %v", h.replies())
+			}
+		}
+		if got := h.conns.Load(); got != 1 {
+			t.Fatalf("ws connections = %d, want 1", got)
+		}
+	})
+}
+
+func TestAgyACPReadEOFWhileChildStaysAliveSettlesImmediately(t *testing.T) {
+	s := startAgyACPFixture(t)
+	if err := s.Send("close-stdout-stay-alive", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+
+	deadline := time.After(2 * time.Second)
+	var gotErr, gotRes bool
+	for !(gotErr && gotRes) {
+		select {
+		case ev := <-s.Events():
+			switch ev.Type {
+			case core.EventError:
+				if ev.Error == nil || !strings.Contains(ev.Error.Error(), "stream closed") {
+					t.Fatalf("unexpected error event: %+v", ev)
+				}
+				gotErr = true
+			case core.EventResult:
+				if !ev.Done || ev.Metadata["agy_usage_incomplete"] != true {
+					t.Fatalf("unexpected result event: %+v", ev)
+				}
+				gotRes = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for immediate EOF settlement while child lingered (gotErr=%v gotRes=%v)", gotErr, gotRes)
+		}
+	}
+	if s.Alive() {
+		t.Fatal("expected Alive() == false immediately after stdout closed")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close stalled waiting for lingering child after stdout EOF")
+	}
+}
+
+func TestAgyACPReadEOFUnblocksBlockedStdinWrite(t *testing.T) {
+	s := startAgyACPFixture(t)
+	async, ok := s.(core.AsyncMidTurnInputSender)
+	if !ok {
+		t.Fatal("expected AsyncMidTurnInputSender on agy ACP session")
+	}
+	if err := s.Send("block-stdin-then-close-stdout", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := async.StartMidTurn(context.Background(), strings.Repeat("x", 512*1024), "", nil, nil)
+		writeDone <- err
+	}()
+
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("expected blocked StartMidTurn write to fail after stdout EOF")
+		}
+		if !errors.Is(err, core.ErrMidTurnDeliveryUncertain) {
+			t.Fatalf("expected ErrMidTurnDeliveryUncertain for partial/blocked write after EOF, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked StartMidTurn stdin write did not unblock after stdout EOF")
+	}
+
+	deadline := time.After(2 * time.Second)
+	var gotErr, gotRes bool
+	for !(gotErr && gotRes) {
+		select {
+		case ev := <-s.Events():
+			switch ev.Type {
+			case core.EventError:
+				if ev.Error == nil || !strings.Contains(ev.Error.Error(), "stream closed") {
+					t.Fatalf("unexpected error event: %+v", ev)
+				}
+				gotErr = true
+			case core.EventResult:
+				if !ev.Done || ev.Metadata["agy_usage_incomplete"] != true {
+					t.Fatalf("unexpected result event: %+v", ev)
+				}
+				gotRes = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for EOF settlement after blocked stdin write (gotErr=%v gotRes=%v)", gotErr, gotRes)
+		}
+	}
+	if s.Alive() {
+		t.Fatal("expected Alive() == false after stdout closed")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close stalled waiting for child after stdout EOF with blocked stdin write")
+	}
+}
+
+type blockingCancelAgySession struct {
+	*agyACPSession
+	atCancel      chan struct{}
+	releaseCancel chan struct{}
+	cancelOnce    sync.Once
+}
+
+func (s *blockingCancelAgySession) CancelTurn() error {
+	s.cancelOnce.Do(func() {
+		close(s.atCancel)
+		<-s.releaseCancel
+	})
+	return s.agyACPSession.CancelTurn()
+}
+
+func TestAgyACPCloudWebSameConnPsDuringCancelTurnRejected(t *testing.T) {
+	atCancel := make(chan struct{})
+	releaseCancel := make(chan struct{})
+	h := startAgyCloudWebHarnessWithWrap(t, func(acp *agyACPSession) core.AgentSession {
+		return &blockingCancelAgySession{
+			agyACPSession: acp,
+			atCancel:      atCancel,
+			releaseCancel: releaseCancel,
+		}
+	})
+
+	h.send(map[string]any{"type": "message", "content": "first"})
+	_ = waitActiveAgyACPSession(t, h.agent, 1, 5*time.Second)
+	h.waitReply("run_command", 5*time.Second)
+
+	h.stopAsync()
+	select {
+	case <-atCancel:
+	case <-time.After(5 * time.Second):
+		t.Fatal("/stop did not enter CancelTurn")
+	}
+
+	h.send(map[string]any{"type": "message", "content": "/ps late during cancel"})
+	h.waitReply("No task is currently running.", 5*time.Second)
+
+	close(releaseCancel)
+	h.waitReply("Execution stopped", 5*time.Second)
+
+	for _, r := range h.replies() {
+		if strings.Contains(r, "P.S. delivered") {
+			t.Fatalf("/ps during CancelTurn must not succeed: %v", h.replies())
+		}
+	}
+	h.send(map[string]any{"type": "message", "content": "alive"})
+	h.waitReply("ALIVE8767", 5*time.Second)
+	if got := h.conns.Load(); got != 1 {
+		t.Fatalf("ws connections = %d, want 1", got)
+	}
+
+	t.Run("idle_normal_message_rejected_during_cancel_turn", func(t *testing.T) {
+		atIdleCancel := make(chan struct{})
+		releaseIdleCancel := make(chan struct{})
+		h2 := startAgyCloudWebHarnessWithWrap(t, func(acp *agyACPSession) core.AgentSession {
+			return &blockingCancelAgySession{
+				agyACPSession: acp,
+				atCancel:      atIdleCancel,
+				releaseCancel: releaseIdleCancel,
+			}
+		})
+
+		h2.send(map[string]any{"type": "message", "content": "alive"})
+		h2.waitReply("ALIVE8767", 5*time.Second)
+
+		h2.stopAsync()
+		select {
+		case <-atIdleCancel:
+		case <-time.After(5 * time.Second):
+			t.Fatal("/stop did not enter CancelTurn on idle session")
+		}
+
+		h2.send(map[string]any{"type": "message", "content": "normal while canceling"})
+		h2.waitReply("Previous request still processing", 5*time.Second)
+
+		close(releaseIdleCancel)
+		h2.waitReply("Execution stopped", 5*time.Second)
+
+		h2.send(map[string]any{"type": "message", "content": "alive"})
+		h2.waitReply("ALIVE8767", 5*time.Second)
+		if got := h2.conns.Load(); got != 1 {
+			t.Fatalf("ws connections = %d, want 1", got)
+		}
+	})
+}
+
+type blockingFailWriteCloser struct {
+	mu       sync.Mutex
+	calls    int
+	failCall int
+	entered  chan struct{}
+	release  chan struct{}
+	failErr  error
+}
+
+func (w *blockingFailWriteCloser) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.calls++
+	call := w.calls
+	w.mu.Unlock()
+	if call == w.failCall {
+		close(w.entered)
+		<-w.release
+		return 0, w.failErr
+	}
+	return 0, errors.New("broken pipe")
+}
+
+func (w *blockingFailWriteCloser) Close() error { return nil }
+
+func TestAgyACPMidTurnZeroByteWriteFailureAfterOriginalEndsFinishesTurn(t *testing.T) {
+	t.Run("mid_turn_zero_byte_failure_after_original_ends_finishes_turn", func(t *testing.T) {
+		s := newUnitAgyACPSession()
+		defer s.cancel()
+
+		w := &blockingFailWriteCloser{
+			failCall: 1,
+			entered:  make(chan struct{}),
+			release:  make(chan struct{}),
+			failErr:  errors.New("broken pipe"),
+		}
+		s.stdin = w
+
+		s.stateMu.Lock()
+		s.prompts["1"] = &agyACPPrompt{}
+		s.nextID = 1
+		s.stateMu.Unlock()
+
+		startErrCh := make(chan error, 1)
+		go func() {
+			_, err := s.StartMidTurn(context.Background(), "mid-B-zero-byte-fail", "", nil, nil)
+			startErrCh <- err
+		}()
+
+		select {
+		case <-w.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartMidTurn write did not enter stdin.Write")
+		}
+
+		respA, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  map[string]any{"stopReason": "end_turn"},
+		})
+		s.dispatchACP(respA)
+
+		if evs := drainACPEvents(s.events); len(evs) != 0 {
+			t.Fatalf("expected no EventResult while prompt B still in map, got %+v", evs)
+		}
+
+		close(w.release)
+		select {
+		case err := <-startErrCh:
+			if err == nil || !strings.Contains(err.Error(), "broken pipe") {
+				t.Fatalf("expected raw broken pipe error, got %v", err)
+			}
+			if errors.Is(err, core.ErrMidTurnDeliveryUncertain) {
+				t.Fatalf("0-byte write failure must not be wrapped as ErrMidTurnDeliveryUncertain: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocked StartMidTurn write did not return")
+		}
+
+		select {
+		case ev := <-s.Events():
+			if ev.Type != core.EventResult || !ev.Done {
+				t.Fatalf("expected final EventResult after last failing mid-turn prompt removed, got %+v", ev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for EventResult after mid-turn 0-byte write failure removed last prompt")
+		}
+	})
+
+	t.Run("concurrent_original_and_mid_turn_zero_byte_failures_do_not_finish_turn", func(t *testing.T) {
+		s := newUnitAgyACPSession()
+		defer s.cancel()
+
+		w := &blockingFailWriteCloser{
+			failCall: 1,
+			entered:  make(chan struct{}),
+			release:  make(chan struct{}),
+			failErr:  errors.New("broken pipe"),
+		}
+		s.stdin = w
+
+		sendErrCh := make(chan error, 1)
+		go func() {
+			sendErrCh <- s.Send("orig-zero-byte-fail", "", nil, nil)
+		}()
+
+		select {
+		case <-w.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Send write did not enter stdin.Write")
+		}
+
+		midErrCh := make(chan error, 1)
+		go func() {
+			_, err := s.StartMidTurn(context.Background(), "mid-zero-byte-fail", "", nil, nil)
+			midErrCh <- err
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			s.stateMu.Lock()
+			n := len(s.prompts)
+			s.stateMu.Unlock()
+			if n == 2 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		s.stateMu.Lock()
+		n := len(s.prompts)
+		s.stateMu.Unlock()
+		if n != 2 {
+			t.Fatalf("expected both prompts registered before unblocking writes, got %d", n)
+		}
+
+		close(w.release)
+		for _, ch := range []chan error{sendErrCh, midErrCh} {
+			select {
+			case err := <-ch:
+				if err == nil || !strings.Contains(err.Error(), "broken pipe") {
+					t.Fatalf("expected raw broken pipe error, got %v", err)
+				}
+				if errors.Is(err, core.ErrMidTurnDeliveryUncertain) {
+					t.Fatalf("0-byte write failure must not be wrapped as ErrMidTurnDeliveryUncertain: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("concurrent failing write did not return")
+			}
+		}
+
+		if evs := drainACPEvents(s.events); len(evs) != 0 {
+			t.Fatalf("expected no EventResult when original prompt never completed, got %+v", evs)
+		}
+	})
+}
+
+func TestAgyACPReadLoopNotBlockedByInboundRequestsBeforeEOF(t *testing.T) {
+	s := startAgyACPFixture(t)
+	async, ok := s.(core.AsyncMidTurnInputSender)
+	if !ok {
+		t.Fatal("expected AsyncMidTurnInputSender on agy ACP session")
+	}
+	if err := s.Send("inbound-requests-then-close-stdout", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAgyACPEvent(t, s, core.EventToolUse)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := async.StartMidTurn(context.Background(), strings.Repeat("x", 512*1024), "", nil, nil)
+		writeDone <- err
+	}()
+
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("expected blocked StartMidTurn write to fail after stdout EOF")
+		}
+		if !errors.Is(err, core.ErrMidTurnDeliveryUncertain) {
+			t.Fatalf("expected ErrMidTurnDeliveryUncertain for blocked write unblocked on EOF, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("read loop stalled on inbound requests instead of reaching EOF and closing stdin")
+	}
+
+	deadline := time.After(3 * time.Second)
+	var gotErr, gotRes bool
+	for !(gotErr && gotRes) {
+		select {
+		case ev := <-s.Events():
+			switch ev.Type {
+			case core.EventError:
+				if ev.Error == nil || !strings.Contains(ev.Error.Error(), "stream closed") {
+					t.Fatalf("unexpected error event: %+v", ev)
+				}
+				gotErr = true
+			case core.EventResult:
+				if !ev.Done || ev.Metadata["agy_usage_incomplete"] != true {
+					t.Fatalf("unexpected result event: %+v", ev)
+				}
+				gotRes = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for EOF settlement (gotErr=%v gotRes=%v)", gotErr, gotRes)
+		}
+	}
+	if s.Alive() {
+		t.Fatal("expected Alive() == false after stdout closed")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close stalled waiting for child/reply writer after EOF")
+	}
+}
+
+type recordingNopWriteCloser struct {
+	mu     sync.Mutex
+	closed bool
+	lines  []string
+}
+
+func (w *recordingNopWriteCloser) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(p)), "\n") {
+		if line != "" {
+			w.lines = append(w.lines, line)
+		}
+	}
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func (w *recordingNopWriteCloser) Close() error {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *recordingNopWriteCloser) isClosed() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.closed
+}
+
+func (w *recordingNopWriteCloser) snapshotLines() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.lines...)
+}
+
+func TestAgyACPInboundReplyQueueOverflowTerminatesTransportWhileStdoutOpen(t *testing.T) {
+	t.Run("unit_paused_consumer_65_requests_settles_and_closes", func(t *testing.T) {
+		s := newUnitAgyACPSession()
+		defer s.cancel()
+
+		s.asyncReplies = make(chan any, agyACPAsyncReplyQueueCap)
+		w := &recordingNopWriteCloser{}
+		s.stdin = w
+		s.stateMu.Lock()
+		s.prompts["1"] = &agyACPPrompt{}
+		s.stateMu.Unlock()
+
+		for i := 0; i < agyACPAsyncReplyQueueCap+1; i++ {
+			line, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      fmt.Sprintf("req-%d", i),
+				"method":  "fs/read_text_file",
+				"params":  map[string]any{},
+			})
+			s.dispatchACP(line)
+		}
+
+		if s.Alive() {
+			t.Fatal("expected Alive() == false after reply queue overflow")
+		}
+		if !w.isClosed() {
+			t.Fatal("expected stdin closed after reply queue overflow")
+		}
+		select {
+		case <-s.ctx.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected session context canceled after reply queue overflow")
+		}
+
+		var gotErr, gotRes bool
+		deadline := time.After(2 * time.Second)
+		for !(gotErr && gotRes) {
+			select {
+			case ev := <-s.Events():
+				switch ev.Type {
+				case core.EventError:
+					if ev.Error == nil || !strings.Contains(ev.Error.Error(), "reply queue overflow") {
+						t.Fatalf("unexpected error event: %+v", ev)
+					}
+					gotErr = true
+				case core.EventResult:
+					if !ev.Done || ev.Metadata["agy_usage_incomplete"] != true {
+						t.Fatalf("unexpected result event: %+v", ev)
+					}
+					gotRes = true
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for overflow settlement (gotErr=%v gotRes=%v)", gotErr, gotRes)
+			}
+		}
+	})
+
+	t.Run("subprocess_stdout_open_flood_terminates_and_settles", func(t *testing.T) {
+		s := startAgyACPFixture(t)
+		if err := s.Send("flood-inbound-requests-keep-stdout-open", "", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		var gotErr, gotRes bool
+		deadline := time.After(5 * time.Second)
+		for !(gotErr && gotRes) {
+			select {
+			case ev := <-s.Events():
+				switch ev.Type {
+				case core.EventError:
+					if ev.Error == nil || !strings.Contains(ev.Error.Error(), "reply queue overflow") {
+						t.Fatalf("unexpected error event: %+v", ev)
+					}
+					gotErr = true
+				case core.EventResult:
+					if !ev.Done || ev.Metadata["agy_usage_incomplete"] != true {
+						t.Fatalf("unexpected result event: %+v", ev)
+					}
+					gotRes = true
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for stdout-open flood settlement (gotErr=%v gotRes=%v)", gotErr, gotRes)
+			}
+		}
+
+		if s.Alive() {
+			t.Fatal("expected Alive() == false after stdout-open flood overflow")
+		}
+		closed := make(chan error, 1)
+		go func() { closed <- s.Close() }()
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatalf("Close returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close stalled on stdout-open process after overflow")
+		}
+	})
+}
+
+type notifyLargeWriteCloser struct {
+	io.WriteCloser
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (w *notifyLargeWriteCloser) Write(p []byte) (int, error) {
+	if len(p) > 32*1024 {
+		w.once.Do(func() { close(w.entered) })
+	}
+	return w.WriteCloser.Write(p)
+}
+
+func TestAgyACPCloudWebSameConnBlockedStdinWriteCanStopWhileStdoutOpen(t *testing.T) {
+	enteredWrite := make(chan struct{})
+	var sessionCount atomic.Int32
+	h := startAgyCloudWebHarnessWithWrap(t, func(acp *agyACPSession) core.AgentSession {
+		if sessionCount.Add(1) == 1 {
+			acp.stdin = &notifyLargeWriteCloser{
+				WriteCloser: acp.stdin,
+				entered:     enteredWrite,
+			}
+		}
+		return acp
+	})
+
+	h.send(map[string]any{"type": "message", "content": "block-stdin-keep-stdout-open"})
+	_ = waitActiveAgyACPSession(t, h.agent, 1, 5*time.Second)
+	h.waitReply("run_command", 5*time.Second)
+
+	h.send(map[string]any{"type": "message", "content": "/ps " + strings.Repeat("x", 2*1024*1024)})
+	select {
+	case <-enteredWrite:
+	case <-time.After(5 * time.Second):
+		t.Fatal("mid-turn write did not reach blocked stdin.Write")
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	h.stopAsync()
+	h.waitReply("Execution stopped", 5*time.Second)
+
+	for _, r := range h.replies() {
+		if strings.Contains(r, "P.S. delivered") {
+			t.Fatalf("blocked /ps must not succeed after /stop: %v", h.replies())
+		}
+	}
+	h.send(map[string]any{"type": "message", "content": "alive"})
+	h.waitReply("ALIVE8767", 5*time.Second)
+	if got := h.conns.Load(); got != 1 {
+		t.Fatalf("ws connections = %d, want 1", got)
+	}
+}
+
+func TestAgyACPInboundReplyBrokenPipeTerminatesTurnWhileStdoutOpen(t *testing.T) {
+	t.Run("single_inbound_reply_broken_pipe", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = pr.Close()
+		defer func() { _ = pw.Close() }()
+
+		s := newUnitAgyACPSession()
+		s.asyncReplies = make(chan any, agyACPAsyncReplyQueueCap)
+		s.stdin = pw
+		s.wg.Add(1)
+		go s.writeACPReplies()
+		t.Cleanup(func() {
+			s.cancel()
+			s.closeStdin()
+			s.wg.Wait()
+		})
+
+		midHandover := make(chan error, 1)
+		s.stateMu.Lock()
+		s.prompts["1"] = &agyACPPrompt{}
+		s.prompts["2"] = &agyACPPrompt{handover: midHandover}
+		s.stateMu.Unlock()
+
+		line, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      99,
+			"method":  "fs/read_text_file",
+			"params":  map[string]any{},
+		})
+		s.dispatchACP(line)
+
+		select {
+		case herr := <-midHandover:
+			if !errors.Is(herr, core.ErrMidTurnDeliveryUncertain) {
+				t.Fatalf("expected ErrMidTurnDeliveryUncertain on handover, got %v", herr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for handover settlement after reply broken pipe")
+		}
+
+		var gotErr, gotRes bool
+		deadline := time.After(2 * time.Second)
+		for !(gotErr && gotRes) {
+			select {
+			case ev := <-s.Events():
+				switch ev.Type {
+				case core.EventError:
+					if ev.Error == nil || !strings.Contains(ev.Error.Error(), "reply write failed") {
+						t.Fatalf("unexpected error event: %+v", ev)
+					}
+					gotErr = true
+				case core.EventResult:
+					if !ev.Done || ev.Metadata["agy_usage_incomplete"] != true {
+						t.Fatalf("unexpected result event: %+v", ev)
+					}
+					gotRes = true
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for terminal events after reply EPIPE (gotErr=%v gotRes=%v)", gotErr, gotRes)
+			}
+		}
+
+		if s.Alive() {
+			t.Fatal("expected Alive() == false after async reply EPIPE")
+		}
+		select {
+		case <-s.ctx.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected session context canceled after async reply EPIPE")
+		}
+	})
+
+	t.Run("respond_permission_broken_pipe_with_full_events_does_not_deadlock", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = pr.Close()
+		defer func() { _ = pw.Close() }()
+
+		s := newUnitAgyACPSession()
+		s.stdin = pw
+		s.stateMu.Lock()
+		s.prompts["1"] = &agyACPPrompt{}
+		s.stateMu.Unlock()
+		s.permMu.Lock()
+		s.permissions["perm-1"] = agyACPPermission{id: json.RawMessage(`"perm-1"`)}
+		s.permMu.Unlock()
+		t.Cleanup(func() { s.cancel() })
+
+		for i := 0; i < cap(s.events); i++ {
+			s.events <- core.Event{Type: core.EventText, Content: "fill"}
+		}
+
+		respDone := make(chan error, 1)
+		go func() {
+			respDone <- s.RespondPermission("perm-1", core.PermissionResult{Behavior: "allow"})
+		}()
+
+		select {
+		case rerr := <-respDone:
+			if rerr == nil {
+				t.Fatal("expected RespondPermission error on broken pipe")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("RespondPermission deadlocked with saturated event buffer")
+		}
+
+		var gotErr, gotRes bool
+		deadline := time.After(2 * time.Second)
+		for !(gotErr && gotRes) {
+			select {
+			case ev := <-s.Events():
+				switch ev.Type {
+				case core.EventError:
+					gotErr = true
+				case core.EventResult:
+					if ev.Done && ev.Metadata["agy_usage_incomplete"] == true {
+						gotRes = true
+					}
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for terminal events after RespondPermission EPIPE (gotErr=%v gotRes=%v)", gotErr, gotRes)
+			}
+		}
+		if s.Alive() {
+			t.Fatal("expected Alive() == false after RespondPermission EPIPE")
+		}
+	})
+}
+
+type recordingMethodWriteCloser struct {
+	mu      sync.Mutex
+	methods []string
+	closed  bool
+}
+
+func (w *recordingMethodWriteCloser) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, io.ErrClosedPipe
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(p)), "\n") {
+		if line == "" {
+			continue
+		}
+		var msg struct {
+			Method string `json:"method"`
+		}
+		if json.Unmarshal([]byte(line), &msg) == nil && msg.Method != "" {
+			w.methods = append(w.methods, msg.Method)
+		}
+	}
+	return len(p), nil
+}
+
+func (w *recordingMethodWriteCloser) Close() error {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *recordingMethodWriteCloser) snapshotMethods() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.methods...)
+}
+
+type rolloverWrapAgySession struct {
+	*agyACPSession
+	starts     atomic.Int32
+	ps1Entered chan struct{}
+	ps1Release chan struct{}
+	once       sync.Once
+}
+
+func (s *rolloverWrapAgySession) StartMidTurn(ctx context.Context, prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (<-chan error, error) {
+	n := s.starts.Add(1)
+	if n == 1 && s.ps1Entered != nil {
+		s.once.Do(func() { close(s.ps1Entered) })
+		<-s.ps1Release
+	}
+	return s.agyACPSession.StartMidTurn(ctx, prompt, messageID, images, files)
+}
+
+func TestAgyACPStartMidTurnRejectedAfterCancelTurnWhilePromptOpen(t *testing.T) {
+	t.Run("after_cancel_turn_written", func(t *testing.T) {
+		s := newUnitAgyACPSession()
+		defer s.cancel()
+		rec := &recordingMethodWriteCloser{}
+		s.stdin = rec
+
+		s.stateMu.Lock()
+		s.turnSequence = 1
+		s.activeTurnSeq.Store(1)
+		s.prompts["1"] = &agyACPPrompt{}
+		s.stateMu.Unlock()
+
+		if err := s.CancelTurn(); err != nil {
+			t.Fatalf("CancelTurn failed: %v", err)
+		}
+
+		if _, err := s.StartMidTurn(context.Background(), "stale-after-cancel", "", nil, nil); err == nil {
+			t.Fatal("expected StartMidTurn to be rejected after CancelTurn while prompt still open")
+		}
+
+		methods := rec.snapshotMethods()
+		if len(methods) != 1 || methods[0] != "session/cancel" {
+			t.Fatalf("written JSON-RPC methods = %v, want only [session/cancel]", methods)
+		}
+	})
+
+	t.Run("cancelled_ctx_before_write_after_state_check", func(t *testing.T) {
+		s := newUnitAgyACPSession()
+		defer s.cancel()
+		rec := &recordingMethodWriteCloser{}
+		s.stdin = rec
+
+		s.stateMu.Lock()
+		s.turnSequence = 1
+		s.activeTurnSeq.Store(1)
+		s.prompts["1"] = &agyACPPrompt{}
+		s.stateMu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := s.StartMidTurn(ctx, "stale-cancelled-ctx", "", nil, nil); err == nil {
+			t.Fatal("expected StartMidTurn to reject cancelled context with zero bytes written")
+		}
+		if methods := rec.snapshotMethods(); len(methods) != 0 {
+			t.Fatalf("expected zero writes for cancelled ctx, got %v", methods)
+		}
+	})
+
+	t.Run("cloud_web_ps_queued_across_natural_turn_rollover_does_not_leak_to_next_turn", func(t *testing.T) {
+		ps1Entered := make(chan struct{})
+		ps1Release := make(chan struct{})
+		var wrapped *rolloverWrapAgySession
+		var sessionCount atomic.Int32
+		h := startAgyCloudWebHarnessWithWrap(t, func(acp *agyACPSession) core.AgentSession {
+			if sessionCount.Add(1) == 1 {
+				wrapped = &rolloverWrapAgySession{
+					agyACPSession: acp,
+					ps1Entered:    ps1Entered,
+					ps1Release:    ps1Release,
+				}
+				return wrapped
+			}
+			return acp
+		})
+
+		h.send(map[string]any{"type": "message", "content": "natural-rollover-turn1"})
+		_ = waitActiveAgyACPSession(t, h.agent, 1, 5*time.Second)
+		h.waitReply("run_command", 5*time.Second)
+
+		h.send(map[string]any{"type": "message", "content": "/ps first-ps-block"})
+		select {
+		case <-ps1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("/ps #1 did not enter StartMidTurn")
+		}
+		h.send(map[string]any{"type": "message", "content": "/ps second-ps-should-not-leak"})
+		h.send(map[string]any{"type": "message", "content": "natural-rollover-turn2"})
+
+		if err := os.WriteFile(filepath.Join(h.agent.workDir, "finish_turn1"), []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h.waitReply("ROLLOVER_TURN1_OK", 5*time.Second)
+		h.waitReply("turn2_tool", 5*time.Second)
+
+		close(ps1Release)
+		h.waitReply("No task is currently running.", 5*time.Second)
+
+		if got := wrapped.starts.Load(); got != 1 {
+			t.Fatalf("StartMidTurn calls = %d, want 1 (/ps #2 must not run during Turn 2)", got)
+		}
+
+		if err := os.WriteFile(filepath.Join(h.agent.workDir, "finish_turn2"), []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h.waitReply("ROLLOVER_TURN2_OK", 5*time.Second)
+		if got := h.conns.Load(); got != 1 {
+			t.Fatalf("ws connections = %d, want 1", got)
+		}
+	})
+}
+
+type blockingNoopWriteCloser struct {
+	mu     sync.Mutex
+	closed bool
+}
+
+func (w *blockingNoopWriteCloser) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	closed := w.closed
+	w.mu.Unlock()
+	if closed {
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+
+func (w *blockingNoopWriteCloser) Close() error {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	return nil
+}
+
+type perm2BlockingWriteCloser struct {
+	inner   io.WriteCloser
+	entered chan struct{}
+	closed  chan struct{}
+	entOnce sync.Once
+	clsOnce sync.Once
+}
+
+func (w *perm2BlockingWriteCloser) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "permission-approve-2") {
+		w.entOnce.Do(func() { close(w.entered) })
+		<-w.closed
+		return 0, io.ErrClosedPipe
+	}
+	return w.inner.Write(p)
+}
+
+func (w *perm2BlockingWriteCloser) Close() error {
+	w.clsOnce.Do(func() { close(w.closed) })
+	return w.inner.Close()
+}
+
+func TestAgyACPCancelTurnBoundedWhenStateMuBlockedByFullEvents(t *testing.T) {
+	t.Run("unit_state_mu_held_by_full_events_returns_within_timeout", func(t *testing.T) {
+		s := newUnitAgyACPSession()
+		s.stdin = &blockingNoopWriteCloser{}
+		s.stateMu.Lock()
+		s.turnSequence = 1
+		s.activeTurnSeq.Store(1)
+		s.prompts["1"] = &agyACPPrompt{}
+		s.stateMu.Unlock()
+
+		for i := 0; i < cap(s.events); i++ {
+			s.events <- core.Event{Type: core.EventText, Content: "fill"}
+		}
+
+		updateLine, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"sessionId": "unit-session",
+				"update": map[string]any{
+					"sessionUpdate": "tool_call",
+					"toolCallId":    "t-blocked",
+					"name":          "run_command",
+					"status":        "in_progress",
+				},
+			},
+		})
+		dispatchDone := make(chan struct{})
+		go func() {
+			s.dispatchACP(updateLine)
+			close(dispatchDone)
+		}()
+
+		lockDeadline := time.Now().Add(time.Second)
+		for time.Now().Before(lockDeadline) {
+			if !s.stateMu.TryLock() {
+				break
+			}
+			s.stateMu.Unlock()
+			time.Sleep(time.Millisecond)
+		}
+		if s.stateMu.TryLock() {
+			s.stateMu.Unlock()
+			t.Fatal("expected dispatchACP to hold s.stateMu while waiting on full event buffer")
+		}
+
+		start := time.Now()
+		err := s.CancelTurn()
+		elapsed := time.Since(start)
+		if err == nil || !strings.Contains(err.Error(), "cancel timed out") {
+			t.Fatalf("expected cancel timeout error, got %v", err)
+		}
+		if elapsed >= 600*time.Millisecond {
+			t.Fatalf("CancelTurn took %v waiting on stateMu; expected < 600ms", elapsed)
+		}
+
+		_ = s.Close()
+		_ = drainACPEvents(s.events)
+		select {
+		case <-dispatchDone:
+		case <-time.After(time.Second):
+			t.Fatal("dispatchACP did not unblock after Close")
+		}
+	})
+
+	t.Run("engine_approve_all_wedged_stdin_full_events_stop_recovers", func(t *testing.T) {
+		enteredPerm2Write := make(chan struct{})
+		var sessionCount atomic.Int32
+		h := startAgyCloudWebHarnessWithWrap(t, func(acp *agyACPSession) core.AgentSession {
+			if sessionCount.Add(1) == 1 {
+				acp.stdin = &perm2BlockingWriteCloser{
+					inner:   acp.stdin,
+					entered: enteredPerm2Write,
+					closed:  make(chan struct{}),
+				}
+			}
+			return acp
+		})
+
+		h.send(map[string]any{"type": "message", "content": "approve-all-flood-events-block-stdin"})
+		acp := waitActiveAgyACPSession(t, h.agent, 1, 5*time.Second)
+		h.waitReply("allow all test", 5*time.Second)
+
+		h.send(map[string]any{"type": "message", "content": "allow all"})
+
+		select {
+		case <-enteredPerm2Write:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Approve All RespondPermission did not hit wedged perm2 stdin write")
+		}
+
+		fillDeadline := time.Now().Add(5 * time.Second)
+		for len(acp.events) < cap(acp.events) && time.Now().Before(fillDeadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if len(acp.events) < cap(acp.events) {
+			t.Fatalf("expected ACP events buffer saturated (%d/%d)", len(acp.events), cap(acp.events))
+		}
+		time.Sleep(25 * time.Millisecond)
+
+		h.stopAsync()
+		h.waitReply("Execution stopped", 3*time.Second)
+
+		h.send(map[string]any{"type": "message", "content": "alive"})
+		h.waitReply("ALIVE8767", 5*time.Second)
+		if got := h.conns.Load(); got != 1 {
+			t.Fatalf("ws connections = %d, want 1", got)
+		}
+	})
+}
+
+func TestAgyACPRespondPermissionSucceedsWhenStateMuHeldByFullEvents(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	w := &recordingNopWriteCloser{}
+	s.stdin = w
+	s.stateMu.Lock()
+	s.turnSequence = 1
+	s.activeTurnSeq.Store(1)
+	s.prompts["1"] = &agyACPPrompt{}
+	s.stateMu.Unlock()
+	s.permMu.Lock()
+	s.permissions["\"perm-1\""] = agyACPPermission{
+		id: json.RawMessage(`"perm-1"`),
+		options: []struct {
+			ID   string `json:"optionId"`
+			Kind string `json:"kind"`
+		}{{ID: "opt-allow", Kind: "allow_once"}},
+	}
+	s.permMu.Unlock()
+
+	for i := 0; i < cap(s.events); i++ {
+		s.events <- core.Event{Type: core.EventText, Content: "fill"}
+	}
+
+	updateLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "unit-session",
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    "t-perm-blocked",
+				"name":          "run_command",
+				"status":        "in_progress",
+			},
+		},
+	})
+	dispatchDone := make(chan struct{})
+	go func() {
+		s.dispatchACP(updateLine)
+		close(dispatchDone)
+	}()
+
+	lockDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(lockDeadline) {
+		if !s.stateMu.TryLock() {
+			break
+		}
+		s.stateMu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+	if s.stateMu.TryLock() {
+		s.stateMu.Unlock()
+		t.Fatal("expected dispatchACP to hold s.stateMu inside full emitACP")
+	}
+
+	respErr := make(chan error, 1)
+	go func() {
+		respErr <- s.RespondPermission("\"perm-1\"", core.PermissionResult{Behavior: "allow"})
+	}()
+
+	select {
+	case err := <-respErr:
+		if err != nil {
+			t.Fatalf("RespondPermission failed while stateMu held: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("RespondPermission deadlocked with full events holding stateMu after successful write")
+	}
+
+	s.permMu.Lock()
+	remaining := len(s.permissions)
+	s.permMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("remaining permissions = %d, want 0 after RespondPermission", remaining)
+	}
+	lines := w.snapshotLines()
+	if len(lines) != 1 || !strings.Contains(lines[0], "opt-allow") {
+		t.Fatalf("unexpected written permission lines: %v", lines)
+	}
+
+	s.cancel()
+	_ = drainACPEvents(s.events)
+	select {
+	case <-dispatchDone:
+	case <-time.After(time.Second):
+		t.Fatal("dispatchACP did not unblock after drain")
+	}
+}
+
+func startScriptedUnitACP(t *testing.T, timeout time.Duration, onPrompt func(s *agyACPSession, id json.RawMessage, text string, call int)) *agyACPSession {
+	t.Helper()
+	pr, pw := io.Pipe()
+	base := newAntigravitySessionState(context.Background(), "agy", nil, "/tmp", "gemini-3.8-flash-high", "yolo", "", nil, timeout)
+	s := &agyACPSession{
+		antigravitySession: base,
+		stdin:              pw,
+		waiters:            make(map[string]chan agyACPReply),
+		prompts:            make(map[string]*agyACPPrompt),
+		permissions:        make(map[string]agyACPPermission),
+		ready:              true,
+	}
+	s.chatID.Store("unit-session")
+
+	scannerDone := make(chan struct{})
+	go func() {
+		defer close(scannerDone)
+		scanner := bufio.NewScanner(pr)
+		calls := 0
+		for scanner.Scan() {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Params struct {
+					Prompt []struct {
+						Text string `json:"text"`
+					} `json:"prompt"`
+				} `json:"params"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &req) != nil {
+				continue
+			}
+			if req.Method == "session/prompt" && len(req.Params.Prompt) > 0 {
+				calls++
+				idCopy := append(json.RawMessage(nil), req.ID...)
+				onPrompt(s, idCopy, req.Params.Prompt[0].Text, calls)
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		_ = s.Close()
+		_ = pr.Close()
+		<-scannerDone
+	})
+	return s
+}
+
+func TestAgyACPNextTurnIsolatedAfterUnsettledCancel(t *testing.T) {
+	t.Run("waits_for_cancelled_prompt_then_emits_turn2_result", func(t *testing.T) {
+		p1Written := make(chan json.RawMessage, 1)
+		p2Written := make(chan struct{})
+		s := startScriptedUnitACP(t, 0, func(s *agyACPSession, id json.RawMessage, _ string, call int) {
+			if call == 1 {
+				p1Written <- id
+				return
+			}
+			if call == 2 {
+				close(p2Written)
+				up, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "unit-session",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "TURN2_OK"},
+						},
+					},
+				})
+				s.dispatchACP(up)
+				resp, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result":  map[string]any{"stopReason": "end_turn", "usage": map[string]any{"inputTokens": 40, "outputTokens": 10}},
+				})
+				s.dispatchACP(resp)
+			}
+		})
+
+		if err := s.Send("turn1", "", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		p1ID := <-p1Written
+		if err := s.CancelTurn(); err != nil {
+			t.Fatal(err)
+		}
+
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			resp, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      p1ID,
+				"result":  map[string]any{"stopReason": "cancelled", "usage": map[string]any{"inputTokens": 5, "outputTokens": 0}},
+			})
+			s.dispatchACP(resp)
+		}()
+
+		if err := s.Send("turn2", "", nil, nil); err != nil {
+			t.Fatalf("Send(turn2) failed after cancelled Turn 1 settled: %v", err)
+		}
+		select {
+		case <-p2Written:
+		case <-time.After(time.Second):
+			t.Fatal("Turn 2 prompt was not written")
+		}
+
+		if got := nextAgyACPEvent(t, s, core.EventText).Content; got != "TURN2_OK" {
+			t.Fatalf("Turn 2 text = %q, want TURN2_OK", got)
+		}
+		res := nextAgyACPEvent(t, s, core.EventResult)
+		if !res.Done || res.InputTokens != 40 {
+			t.Fatalf("unexpected Turn 2 EventResult: %+v", res)
+		}
+	})
+
+	t.Run("configured_timeout_fires_on_turn2_after_cancelled_turn1", func(t *testing.T) {
+		p1Written := make(chan json.RawMessage, 1)
+		s := startScriptedUnitACP(t, 60*time.Millisecond, func(s *agyACPSession, id json.RawMessage, _ string, call int) {
+			if call == 1 {
+				p1Written <- id
+			}
+		})
+
+		if err := s.Send("turn1", "", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		p1ID := <-p1Written
+		if err := s.CancelTurn(); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			resp, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      p1ID,
+				"result":  map[string]any{"stopReason": "cancelled"},
+			})
+			s.dispatchACP(resp)
+		}()
+
+		if err := s.Send("turn2-stalls", "", nil, nil); err != nil {
+			t.Fatalf("Send(turn2) failed: %v", err)
+		}
+
+		var gotTimeoutErr, gotRes bool
+		deadline := time.After(500 * time.Millisecond)
+		for !(gotTimeoutErr && gotRes) {
+			select {
+			case ev := <-s.Events():
+				switch ev.Type {
+				case core.EventError:
+					if ev.Error != nil && strings.Contains(ev.Error.Error(), "timed out") {
+						gotTimeoutErr = true
+					}
+				case core.EventResult:
+					if ev.Done {
+						gotRes = true
+					}
+				}
+			case <-deadline:
+				t.Fatalf("Turn 2 configured 60ms timeout did not fire (gotTimeoutErr=%v gotRes=%v)", gotTimeoutErr, gotRes)
+			}
+		}
+		if s.Alive() {
+			t.Fatal("expected session fenced after Turn 2 timeout")
+		}
+	})
+
+	t.Run("wedged_cancelled_prompt_retires_transport_on_next_send", func(t *testing.T) {
+		origWait := agyACPCancelReuseWait
+		agyACPCancelReuseWait = 80 * time.Millisecond
+		t.Cleanup(func() { agyACPCancelReuseWait = origWait })
+
+		s := newUnitAgyACPSession()
+		defer s.cancel()
+		s.stdin = &recordingNopWriteCloser{}
+		s.stateMu.Lock()
+		s.turnSequence = 1
+		s.activeTurnSeq.Store(1)
+		s.prompts["1"] = &agyACPPrompt{}
+		s.stateMu.Unlock()
+
+		if err := s.CancelTurn(); err != nil {
+			t.Fatalf("CancelTurn failed: %v", err)
+		}
+
+		start := time.Now()
+		err := s.Send("turn2-while-p1-wedged", "", nil, nil)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected Send to fail and retire wedged transport when cancelled prompt never settles")
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("Send waited too long (%v) on wedged cancelled prompt", elapsed)
+		}
+		if s.Alive() {
+			t.Fatal("expected Alive() == false after retiring wedged cancelled transport")
+		}
+		if s.ctx.Err() == nil {
+			t.Fatal("expected session context canceled after retiring wedged cancelled transport")
+		}
+	})
+
+	t.Run("cloud_web_wedged_cancel_next_message_recycles_and_succeeds", func(t *testing.T) {
+		origWait := agyACPCancelReuseWait
+		agyACPCancelReuseWait = 80 * time.Millisecond
+		t.Cleanup(func() { agyACPCancelReuseWait = origWait })
+
+		h := startAgyCloudWebHarness(t)
+
+		h.send(map[string]any{"type": "message", "content": "first"})
+		acp := waitActiveAgyACPSession(t, h.agent, 1, 5*time.Second)
+		h.waitReply("run_command", 5*time.Second)
+
+		h.send(map[string]any{"type": "message", "content": "/ps stall-late"})
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			acp.stateMu.Lock()
+			settled := acp.usage.InputTokens == 100 && len(acp.prompts) == 1 && acp.turnTimer == nil && acp.turnDeadline.IsZero()
+			acp.stateMu.Unlock()
+			if settled {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		h.send(map[string]any{"type": "message", "content": "/stop"})
+		h.waitReply("Execution stopped", 5*time.Second)
+
+		h.send(map[string]any{"type": "message", "content": "alive"})
+		h.waitReply("ALIVE8767", 5*time.Second)
+		if acp.Alive() {
+			t.Fatal("expected wedged session #1 to be retired when recycled for Turn 2")
+		}
+		if got := h.conns.Load(); got != 1 {
+			t.Fatalf("ws connections = %d, want 1", got)
+		}
+	})
+}
+
+type hookWriteCloser struct {
+	mu      sync.Mutex
+	onWrite func(call int, p []byte) error
+	writes  int
+	closed  bool
+}
+
+func (w *hookWriteCloser) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.writes++
+	call := w.writes
+	hook := w.onWrite
+	w.mu.Unlock()
+	if hook != nil {
+		if err := hook(call, append([]byte(nil), p...)); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+func (w *hookWriteCloser) Close() error {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	return nil
+}
+
+func TestAgyACPRespondPermissionReusedIDDoesNotDeleteNextRequest(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	s.stateMu.Lock()
+	s.turnSequence = 1
+	s.activeTurnSeq.Store(1)
+	s.prompts["1"] = &agyACPPrompt{}
+	s.stateMu.Unlock()
+
+	makePermLine := func(tool string) []byte {
+		line, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      42,
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "unit-session",
+				"toolCall": map[string]any{
+					"name": tool,
+				},
+				"options": []map[string]any{
+					{"optionId": "opt-allow", "kind": "allow_once"},
+					{"optionId": "opt-reject", "kind": "reject_once"},
+				},
+			},
+		})
+		return line
+	}
+
+	var written []string
+	var wrMu sync.Mutex
+	w := &hookWriteCloser{}
+	w.onWrite = func(call int, p []byte) error {
+		wrMu.Lock()
+		written = append(written, strings.TrimSpace(string(p)))
+		wrMu.Unlock()
+		if call == 1 {
+			s.dispatchACP(makePermLine("SecondTool"))
+			ev := nextAgyACPEvent(t, s, core.EventPermissionRequest)
+			if ev.RequestID != "42" || ev.ToolName != "SecondTool" {
+				return fmt.Errorf("unexpected second permission event: %+v", ev)
+			}
+		}
+		return nil
+	}
+	s.stdin = w
+
+	s.dispatchACP(makePermLine("FirstTool"))
+	ev1 := nextAgyACPEvent(t, s, core.EventPermissionRequest)
+	if ev1.RequestID != "42" || ev1.ToolName != "FirstTool" {
+		t.Fatalf("unexpected first permission event: %+v", ev1)
+	}
+
+	if err := s.RespondPermission("42", core.PermissionResult{Behavior: "allow"}); err != nil {
+		t.Fatalf("first RespondPermission failed: %v", err)
+	}
+	if err := s.RespondPermission("42", core.PermissionResult{Behavior: "deny"}); err != nil {
+		t.Fatalf("second RespondPermission with reused ID failed (stale delete?): %v", err)
+	}
+	if err := s.RespondPermission("42", core.PermissionResult{Behavior: "allow"}); err == nil {
+		t.Fatal("expected third RespondPermission for already-claimed ID to fail")
+	}
+
+	wrMu.Lock()
+	defer wrMu.Unlock()
+	if len(written) != 2 {
+		t.Fatalf("written responses = %d, want 2: %v", len(written), written)
+	}
+	if !strings.Contains(written[0], "opt-allow") || !strings.Contains(written[1], "opt-reject") {
+		t.Fatalf("unexpected written responses: %v", written)
+	}
+}
+
+type scriptedACPUnitAgent struct {
+	*Agent
+	start func(ctx context.Context, sessionID string) (core.AgentSession, error)
+}
+
+func (a *scriptedACPUnitAgent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.start(ctx, sessionID)
+}
+
+type recordedReply struct {
+	replyCtx string
+	content  string
+}
+
+type scriptedReplyPlatform struct {
+	mu      sync.Mutex
+	records []recordedReply
+	notify  chan struct{}
+}
+
+func (p *scriptedReplyPlatform) Name() string                    { return "test" }
+func (p *scriptedReplyPlatform) Start(core.MessageHandler) error { return nil }
+func (p *scriptedReplyPlatform) Stop() error                     { return nil }
+func (p *scriptedReplyPlatform) Reply(_ context.Context, replyCtx any, content string) error {
+	return p.Send(context.Background(), replyCtx, content)
+}
+func (p *scriptedReplyPlatform) Send(_ context.Context, replyCtx any, content string) error {
+	ctxStr, _ := replyCtx.(string)
+	p.mu.Lock()
+	p.records = append(p.records, recordedReply{replyCtx: ctxStr, content: content})
+	p.mu.Unlock()
+	select {
+	case p.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+func (p *scriptedReplyPlatform) waitMatch(t *testing.T, replyCtx, substr string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		p.mu.Lock()
+		for _, r := range p.records {
+			if r.replyCtx == replyCtx && strings.Contains(r.content, substr) {
+				p.mu.Unlock()
+				return
+			}
+		}
+		p.mu.Unlock()
+		select {
+		case <-p.notify:
+		case <-deadline:
+			p.mu.Lock()
+			recs := append([]recordedReply(nil), p.records...)
+			p.mu.Unlock()
+			t.Fatalf("timed out waiting for replyCtx=%q substr=%q; records=%+v", replyCtx, substr, recs)
+		}
+	}
+}
+func (p *scriptedReplyPlatform) snapshot() []recordedReply {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]recordedReply(nil), p.records...)
+}
+
+func TestAgyACPEngineStopTimelyCancelReuseDoesNotLeakNextTurnToOldReplyCtx(t *testing.T) {
+	p := &scriptedReplyPlatform{notify: make(chan struct{}, 32)}
+	pr, pw := io.Pipe()
+	p1Written := make(chan json.RawMessage, 1)
+	cancelWritten := make(chan struct{}, 1)
+	p2Written := make(chan json.RawMessage, 1)
+	permWritten := make(chan struct{}, 1)
+
+	var sessPtr atomic.Pointer[agyACPSession]
+	var spawns atomic.Int32
+	var cancelOnce sync.Once
+	scannerDone := make(chan struct{})
+	go func() {
+		defer close(scannerDone)
+		scanner := bufio.NewScanner(pr)
+		prompts := 0
+		for scanner.Scan() {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Result json.RawMessage `json:"result"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &req) != nil {
+				continue
+			}
+			switch {
+			case req.Method == "session/prompt":
+				prompts++
+				idCopy := append(json.RawMessage(nil), req.ID...)
+				if prompts == 1 {
+					p1Written <- idCopy
+				} else if prompts == 2 {
+					p2Written <- idCopy
+				}
+			case req.Method == "session/cancel":
+				cancelOnce.Do(func() { close(cancelWritten) })
+			case len(req.Result) > 0 && string(req.ID) == `"perm-t2"`:
+				select {
+				case permWritten <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+
+	ag := &scriptedACPUnitAgent{
+		Agent: &Agent{workDir: t.TempDir(), model: "gemini-4-neon", effort: "high", mode: "default"},
+		start: func(_ context.Context, _ string) (core.AgentSession, error) {
+			if spawns.Add(1) > 1 {
+				return nil, fmt.Errorf("unexpected second session spawn")
+			}
+			base := newAntigravitySessionState(context.Background(), "agy", nil, t.TempDir(), "gemini-4-neon", "default", "", nil, 0)
+			s := &agyACPSession{
+				antigravitySession: base,
+				stdin:              pw,
+				waiters:            make(map[string]chan agyACPReply),
+				prompts:            make(map[string]*agyACPPrompt),
+				permissions:        make(map[string]agyACPPermission),
+				ready:              true,
+			}
+			s.chatID.Store("unit-session")
+			sessPtr.Store(s)
+			return s, nil
+		},
+	}
+
+	e := core.NewEngine("acp-timely-cancel-reuse", ag, []core.Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), core.LangEnglish)
+	e.SetStreamPreviewCfg(core.StreamPreviewCfg{Enabled: false})
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = e.Stop()
+		_ = pw.Close()
+		_ = pr.Close()
+		<-scannerDone
+	})
+
+	e.ReceiveMessage(p, &core.Message{
+		SessionKey: "test:user1",
+		Platform:   "test",
+		MessageID:  "m1",
+		Content:    "turn-1-work",
+		ReplyCtx:   "turn-1",
+	})
+	var p1ID json.RawMessage
+	select {
+	case p1ID = <-p1Written:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Turn 1 prompt was not written")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		e.ReceiveMessage(p, &core.Message{
+			SessionKey: "test:user1",
+			Platform:   "test",
+			MessageID:  "stop1",
+			Content:    "/stop",
+			ReplyCtx:   "turn-1",
+		})
+	}()
+	select {
+	case <-cancelWritten:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session/cancel was not written")
+	}
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("/stop did not complete")
+	}
+
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		s := sessPtr.Load()
+		resp, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      p1ID,
+			"result":  map[string]any{"stopReason": "cancelled"},
+		})
+		s.dispatchACP(resp)
+	}()
+
+	e.ReceiveMessage(p, &core.Message{
+		SessionKey: "test:user1",
+		Platform:   "test",
+		MessageID:  "m2",
+		Content:    "turn-2-work",
+		ReplyCtx:   "turn-2",
+	})
+	var p2ID json.RawMessage
+	select {
+	case p2ID = <-p2Written:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Turn 2 prompt was not written on the reused transport")
+	}
+
+	s := sessPtr.Load()
+	permReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "perm-t2",
+		"method":  "session/request_permission",
+		"params": map[string]any{
+			"sessionId": "unit-session",
+			"toolCall":  map[string]any{"name": "Turn2PermTool"},
+			"options": []map[string]any{
+				{"optionId": "opt-allow", "kind": "allow_once"},
+			},
+		},
+	})
+	s.dispatchACP(permReq)
+	p.waitMatch(t, "turn-2", "Turn2PermTool", 2*time.Second)
+
+	e.ReceiveMessage(p, &core.Message{
+		SessionKey: "test:user1",
+		Platform:   "test",
+		MessageID:  "perm-allow",
+		Content:    "allow",
+		ReplyCtx:   "turn-2",
+	})
+	select {
+	case <-permWritten:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Turn 2 permission approval was not written to stdin")
+	}
+
+	up, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": "unit-session",
+			"update": map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content":       map[string]any{"type": "text", "text": "TURN2_REUSE_OK"},
+			},
+		},
+	})
+	s.dispatchACP(up)
+	resp2, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      p2ID,
+		"result":  map[string]any{"stopReason": "end_turn"},
+	})
+	s.dispatchACP(resp2)
+
+	p.waitMatch(t, "turn-2", "TURN2_REUSE_OK", 2*time.Second)
+	if spawns.Load() != 1 {
+		t.Fatalf("StartSession calls = %d, want 1 (same ACP transport reused)", spawns.Load())
+	}
+	for _, r := range p.snapshot() {
+		if r.replyCtx == "turn-1" && (strings.Contains(r.content, "Turn2PermTool") || strings.Contains(r.content, "TURN2_REUSE_OK")) {
+			t.Fatalf("Turn 2 event leaked to stale Turn 1 replyCtx: %+v", r)
+		}
 	}
 }
