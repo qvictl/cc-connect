@@ -289,7 +289,6 @@ type compactProgressWriter struct {
 	style      string
 	usePayload bool
 
-<<<<<<< HEAD
 	content         string
 	entries         []string
 	items           []ProgressCardEntry
@@ -303,17 +302,7 @@ type compactProgressWriter struct {
 	truncated       bool
 	lastSent        string
 	maxEntries      int
-=======
-	content   string
-	entries   []string
-	items     []ProgressCardEntry
-	state     ProgressCardState
-	agentName string
-	lang      Language
-	truncated bool
-	lastSent  string
-	quotas    ProgressCardQuotas
->>>>>>> origin/feat/progress-card-lane-quotas
+	quotas          ProgressCardQuotas
 
 	// Throttle message edits to avoid platform rate limits (e.g. Discord ~5 edits/5s).
 	minUpdateInterval time.Duration
