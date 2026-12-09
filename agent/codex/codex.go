@@ -43,6 +43,7 @@ type Agent struct {
 	mode                  string // "suggest" | "auto-edit" | "full-auto" | "yolo"
 	backend               string // "exec" | "app_server"
 	appServerURL          string
+	sharedAppServer       bool // codex_shared_app_server: one app-server per agent, a thread per session
 	permissionProfile     string
 	codexHome             string
 	systemPrompt          string
@@ -103,6 +104,16 @@ func New(opts map[string]any) (core.Agent, error) {
 
 	requestUserInputTimeout := parseRequestUserInputTimeoutMins(opts["request_user_input_timeout_mins"])
 
+	sharedAppServer, err := parseSharedAppServerOption(opts)
+	if err != nil {
+		return nil, err
+	}
+	if sharedAppServer && (backend != "app_server" || appServerListenURL(appServerURL) != "") {
+		slog.Warn("codex: codex_shared_app_server needs backend=app_server over stdio, ignoring it",
+			"backend", backend, "app_server_url", appServerURL)
+		sharedAppServer = false
+	}
+
 	cmd, cliExtraArgs := core.ParseCmdOpts(opts, "")
 
 	if cmd == "" {
@@ -137,6 +148,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		mode:                    mode,
 		backend:                 backend,
 		appServerURL:            appServerURL,
+		sharedAppServer:         sharedAppServer,
 		permissionProfile:       permissionProfile,
 		codexHome:               strings.TrimSpace(codexHome),
 		systemPrompt:            strings.TrimSpace(systemPrompt),
@@ -152,6 +164,26 @@ func New(opts map[string]any) (core.Agent, error) {
 			RuntimeRoot: strings.TrimSpace(workspaceRuntime),
 		},
 	}, nil
+}
+
+// parseSharedAppServerOption reads codex_shared_app_server (default false).
+func parseSharedAppServerOption(opts map[string]any) (bool, error) {
+	raw, ok := opts["codex_shared_app_server"]
+	if !ok || raw == nil {
+		return false, nil
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v, nil
+	case string:
+		enabled, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return false, fmt.Errorf("codex: codex_shared_app_server must be a boolean")
+		}
+		return enabled, nil
+	default:
+		return false, fmt.Errorf("codex: codex_shared_app_server must be a boolean")
+	}
 }
 
 // parseRequestUserInputTimeoutMins converts request_user_input_timeout_mins
@@ -587,6 +619,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	reasoningEffort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
 	backend := a.backend
 	appServerURL := a.appServerURL
+	sharedAppServer := a.sharedAppServer
 	permissionProfile := a.permissionProfile
 	codexHome := a.codexHome
 	systemPrompt := a.systemPrompt
@@ -603,6 +636,10 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	//   3. sessionEnv — runtime overrides from /env or admin actions
 	extraEnv := append([]string(nil), a.configEnv...)
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
+	// A shared app-server takes the agent-wide env; each thread gets its own
+	// session env, which differs between the sessions sharing the process.
+	processEnv := append([]string(nil), extraEnv...)
+	sessionEnv := append([]string(nil), a.sessionEnv...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	var baseURL string
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
@@ -623,6 +660,39 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		}
 	}
 
+	if backend == "app_server" && sharedAppServer {
+		if prov, reason, envKey, incompatible := sharedIncompatibleEnvHeader(workDir, codexHome, processEnv, sessionEnv, cliExtraArgs, provName); incompatible {
+			slog.Warn("codex: shared app-server disabled for incompatible or unverified provider config; using dedicated process",
+				"provider", prov, "reason", reason, "env_key", envKey)
+			sharedAppServer = false
+		}
+	}
+	if backend == "app_server" && sharedAppServer {
+		s, err := newSharedAppServerSession(ctx, appServerSessionConfig{
+			cliBin:                  cliBin,
+			cliExtraArgs:            cliExtraArgs,
+			url:                     appServerURL,
+			workDir:                 workDir,
+			attachmentDir:           attachmentDir,
+			model:                   model,
+			effort:                  reasoningEffort,
+			mode:                    mode,
+			resumeID:                sessionID,
+			baseURL:                 baseURL,
+			modelProvider:           provName,
+			extraEnv:                processEnv,
+			codexHome:               codexHome,
+			systemPrompt:            systemPrompt,
+			appendPrompt:            appendPrompt,
+			permissionProfile:       permissionProfile,
+			requestUserInputTimeout: requestUserInputTimeout,
+			workspaceDependencies:   workspaceDependencies,
+		}, sessionEnv)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
 	if backend == "app_server" {
 		s, err := newAppServerSession(ctx, cliBin, cliExtraArgs, appServerURL, workDir, model, reasoningEffort, mode, sessionID, baseURL, provName, extraEnv, codexHome, systemPrompt, appendPrompt, permissionProfile, requestUserInputTimeout, workspaceDependencies)
 		if err != nil {
@@ -707,6 +777,9 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if a.appServerURL != "" {
 		opts["app_server_url"] = a.appServerURL
+	}
+	if a.sharedAppServer {
+		opts["codex_shared_app_server"] = true
 	}
 	if a.permissionProfile != "" {
 		opts["permission_profile"] = a.permissionProfile
