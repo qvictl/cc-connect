@@ -496,6 +496,7 @@ const (
 	EventThinking          EventType = "thinking"           // thinking/processing status
 	EventModelSwitch       EventType = "model_switch"       // agent CLI moved the turn to another model on its own (see ModelSwitch)
 	EventSubagent          EventType = "subagent"           // a subagent started, made progress or finished (see Event.Subagent)
+	EventCompact           EventType = "compact"            // agent compacted its context; not the end of the turn (details in Metadata)
 )
 
 // ModelSwitch describes a model change the agent CLI made without being asked
