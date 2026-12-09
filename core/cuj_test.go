@@ -3149,7 +3149,6 @@ func (p *reasoningJourneyPlatform) SetCardNavigationHandler(h CardNavigationHand
 	p.navigation = h
 }
 
-<<<<<<< HEAD
 type cujPermissionCardPlatform struct {
 	stubPlatformEngine
 	cards chan *Card
