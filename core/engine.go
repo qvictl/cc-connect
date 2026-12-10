@@ -798,8 +798,7 @@ type modelSwitchState struct {
 // pendingPermission represents a permission request waiting for user response.
 type pendingPermission struct {
 	RequestID       string
-	CallbackID      string     // unique per prompt, including across agent restarts
-	respondMu       sync.Mutex // serializes decisions for this prompt
+	CallbackID      string         // unique per prompt, including across agent restarts
 	ToolName        string
 	ToolInput       map[string]any
 	InputPreview    string
@@ -6756,9 +6755,54 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			sp.discard()
 		}
 	}
+	finalizeCardOnCancel := func() {
+		cleanupPreviewOnExit()
+		if e.ctx.Err() != nil {
+			return
+		}
+		cp.Finalize(ProgressCardStateCompleted)
+		if cardMessageID == nil || e.display.CardMode != "rich" || finalMode {
+			return
+		}
+		state.mu.Lock()
+		p := state.platform
+		agentSess := state.agentSession
+		state.mu.Unlock()
+		if p == nil {
+			p = initPlatform
+		}
+		richSupporter, ok := p.(RichCardSupporter)
+		if !ok {
+			return
+		}
+		silentBody := richCardText()
+		if stripped, ok := stripTrailingSilent(silentBody); ok {
+			silentBody = strings.TrimRight(stripped, " \t\r\n")
+		}
+		if resolver, ok := p.(RichCardMarkdownResolver); ok && silentBody != "" {
+			silentBody = resolver.ResolveRichCardMarkdown(e.ctx, silentBody, true)
+		}
+		footer := e.composeRichStatusFooter(false, turnStart, e.agent, agentSess, workspaceDir)
+		if updater, ok := p.(MessageUpdater); ok {
+			var card string
+			if silentBody != "" || len(toolSteps) > 0 {
+				card = richSupporter.BuildRichCard(CardStatusDone, "", toolSteps, silentBody, false, footer)
+			} else {
+				card = richSupporter.BuildRichCard(CardStatusDone, "", nil, "", false, footer)
+			}
+			if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
+				slog.Debug("rich card: failed to finalize card on turn cancel", "platform", p.Name(), "error", err)
+			}
+		} else if cleaner, ok := p.(PreviewCleaner); ok {
+			if err := cleaner.DeletePreviewMessage(e.ctx, cardMessageID); err != nil {
+				slog.Debug("rich card: failed to delete card on turn cancel", "platform", p.Name(), "error", err)
+			}
+		}
+		cardMessageID = nil
+	}
 	for {
 		if fgCtx.Err() != nil {
-			cleanupPreviewOnExit()
+			finalizeCardOnCancel()
 			return
 		}
 		var event Event
@@ -6779,7 +6823,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			cleanupPreviewOnExit()
 			return
 		case <-fgCtx.Done():
-			cleanupPreviewOnExit()
+			finalizeCardOnCancel()
 			return
 		case event, ok = <-events:
 			if !ok {
@@ -6789,7 +6833,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Lock()
 				state.eventsNeedResync = true
 				state.mu.Unlock()
-				cleanupPreviewOnExit()
+				finalizeCardOnCancel()
 				return
 			}
 		case err := <-pendingSend:
@@ -8456,6 +8500,9 @@ func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen in
 	}
 	if strings.TrimSpace(steps[idx].Summary) == "" && strings.TrimSpace(event.ToolInput) != "" {
 		steps[idx].Summary = toolInputPreview(strings.TrimSpace(formatToolInput(toolName, event.ToolInput)), maxLen)
+	}
+	if steps[idx].ResultTimestamp.IsZero() {
+		steps[idx].ResultTimestamp = time.Now()
 	}
 	steps[idx].Result = result
 	steps[idx].Status = strings.TrimSpace(event.ToolStatus)

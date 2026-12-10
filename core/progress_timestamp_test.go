@@ -141,7 +141,7 @@ func TestAppendToolStep_TodoWriteReplacementShowsLatestCallTime(t *testing.T) {
 	}
 }
 
-func TestCompactProgressWriter_PreservesSeparateToolOccurrenceTimes(t *testing.T) {
+func TestCompactProgressWriter_PreservesMergedToolOccurrenceTimes(t *testing.T) {
 	start := time.Date(2026, 10, 23, 14, 3, 7, 0, time.FixedZone("UTC+8", 8*60*60))
 	for _, payload := range []bool{true, false} {
 		p := &previewCapturePlatform{}
@@ -153,13 +153,12 @@ func TestCompactProgressWriter_PreservesSeparateToolOccurrenceTimes(t *testing.T
 		w.Finalize(ProgressCardStateCompleted)
 		if payload {
 			parsed, ok := ParseProgressCardPayload(w.content)
-			if !ok || len(parsed.Items) != 2 {
+			if !ok || len(parsed.Items) != 1 {
 				t.Fatalf("unexpected payload: %s", w.content)
 			}
-			for i, item := range parsed.Items {
-				if !item.Timestamp.Equal(start.Add(time.Duration(i) * 30 * time.Second)) {
-					t.Fatalf("row %d lost its occurrence time: %+v", i, item)
-				}
+			item := parsed.Items[0]
+			if !item.Timestamp.Equal(start) || !item.ResultTimestamp.Equal(start.Add(30*time.Second)) {
+				t.Fatalf("merged row lost an occurrence time: %+v", item)
 			}
 		} else {
 			for _, want := range []string{"14:03:07 · Bash started", "14:03:37 · Bash completed"} {
@@ -182,20 +181,20 @@ func TestCompactProgressWriter_ToolResultGetsArrivalTime(t *testing.T) {
 	w.AppendStructured(ProgressCardEntry{Kind: ProgressEntryToolResult, Tool: "Bash"}, "Bash completed")
 	afterResult := time.Now()
 	parsed, ok := ParseProgressCardPayload(w.content)
-	if !ok || len(parsed.Items) != 2 {
+	if !ok || len(parsed.Items) != 1 {
 		t.Fatalf("unexpected payload: %s", w.content)
 	}
 	if !parsed.Items[0].Timestamp.Equal(start) {
 		t.Fatalf("tool-use time changed: %+v", parsed.Items[0])
 	}
-	if at := parsed.Items[1].Timestamp; at.Before(beforeResult) || at.After(afterResult) {
+	if at := parsed.Items[0].ResultTimestamp; at.Before(beforeResult) || at.After(afterResult) {
 		t.Fatalf("result time %v is outside arrival interval [%v, %v]", at, beforeResult, afterResult)
 	}
 }
 
 // TestProcessInteractiveEvents_StructuredToolRowsRecordDistinctTimes covers the
-// structured card end to end: the tool-use row keeps the time it was observed,
-// and the separate tool-result row records when the result arrived.
+// structured card end to end: the merged tool row preserves both the time the
+// call was observed and the time its result arrived.
 func TestProcessInteractiveEvents_StructuredToolRowsRecordDistinctTimes(t *testing.T) {
 	p := &stubCompactProgressPlatform{
 		stubPlatformEngine: stubPlatformEngine{n: "feishu"},
@@ -242,25 +241,22 @@ func TestProcessInteractiveEvents_StructuredToolRowsRecordDistinctTimes(t *testi
 	if !ok {
 		t.Fatalf("final progress card is not a structured payload: %q", edits[len(edits)-1])
 	}
-	var use, result *ProgressCardEntry
+	var result *ProgressCardEntry
 	for i := range parsed.Items {
-		switch parsed.Items[i].Kind {
-		case ProgressEntryToolUse:
-			use = &parsed.Items[i]
-		case ProgressEntryToolResult:
+		if parsed.Items[i].Kind == ProgressEntryToolResult {
 			result = &parsed.Items[i]
 		}
 	}
-	if use == nil || result == nil {
-		t.Fatalf("want separate tool-use and tool-result rows: %+v", parsed.Items)
+	if result == nil {
+		t.Fatalf("want merged tool-result row: %+v", parsed.Items)
 	}
-	if use.Timestamp.Before(before) || !use.Timestamp.Before(resultSent) {
-		t.Fatalf("tool-use time %v should be observed before the result was sent at %v", use.Timestamp, resultSent)
+	if result.Timestamp.Before(before) || !result.Timestamp.Before(resultSent) {
+		t.Fatalf("tool-use time %v should be observed before the result was sent at %v", result.Timestamp, resultSent)
 	}
-	if result.Timestamp.Before(resultSent) || result.Timestamp.After(time.Now()) {
-		t.Fatalf("tool-result time %v should be its arrival time (after %v)", result.Timestamp, resultSent)
+	if result.ResultTimestamp.Before(resultSent) || result.ResultTimestamp.After(time.Now()) {
+		t.Fatalf("tool-result time %v should be its arrival time (after %v)", result.ResultTimestamp, resultSent)
 	}
-	if result.Timestamp.Sub(use.Timestamp) < gap {
-		t.Fatalf("tool-use and tool-result rows should carry distinct times: %v vs %v", use.Timestamp, result.Timestamp)
+	if result.ResultTimestamp.Sub(result.Timestamp) < gap {
+		t.Fatalf("tool-use and tool-result times should remain distinct: %v vs %v", result.Timestamp, result.ResultTimestamp)
 	}
 }

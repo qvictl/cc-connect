@@ -73,6 +73,7 @@ func startTestBridge(t *testing.T, token string) (*BridgeServer, string) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/bridge/ws", bs.handleWS)
 	srv := httptest.NewServer(mux)
+	t.Cleanup(bs.Stop)
 	t.Cleanup(srv.Close)
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/bridge/ws"
@@ -186,11 +187,11 @@ func TestBridge_RegisterSendsCapabilitiesSnapshotWhenAdapterSupportsIt(t *testin
 	CurrentVersion = "v2.0.0"
 	CurrentCommit = "deadbeef"
 	CurrentBuildTime = "2026-04-11T00:00:00Z"
-	defer func() {
+	t.Cleanup(func() {
 		CurrentVersion = prevVersion
 		CurrentCommit = prevCommit
 		CurrentBuildTime = prevBuildTime
-	}()
+	})
 
 	bs, wsURL := startTestBridge(t, "")
 	bp := bs.NewPlatform("test-proj")

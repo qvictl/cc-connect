@@ -52,7 +52,7 @@ func TestAppServerGoalRebasePreservesSharedSteering(t *testing.T) {
 					t.Fatalf("follow-up text lost: %#v", input)
 				}
 				if failSteer {
-					s.handleResponse(rpcResponseEnvelope{ID: req.ID, Error: &rpcError{Code: -32000, Message: "no active turn"}})
+					s.handleResponse(rpcResponseEnvelope{ID: req.ID, Error: &rpcError{Code: -32602, Message: "no active turn"}})
 				} else {
 					s.handleResponse(rpcResponseEnvelope{ID: req.ID, Result: json.RawMessage(`{"turnId":"active-turn"}`)})
 				}

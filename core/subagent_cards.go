@@ -536,7 +536,14 @@ func (c *subagentCards) newWriter(op subagentOp) *compactProgressWriter {
 	render := func(content string) string {
 		return c.e.renderOutgoingContentForWorkspace(p, content, workspaceDir)
 	}
-	w := newCompactProgressWriter(c.e.ctx, op.platform, op.replyCtx, label, c.e.i18n.CurrentLang(), render)
+	w := newCompactProgressWriterWithQuotas(
+		c.e.ctx, op.platform, op.replyCtx, label, c.e.i18n.CurrentLang(), render,
+		ProgressCardQuotas{
+			Tools:    DefaultProgressMaxTools,
+			Thinking: DefaultProgressMaxThinking,
+			Updates:  DefaultProgressMaxTools,
+		},
+	)
 	// Keep the label as written: the generic agent-name normalisation would
 	// capitalise a subagent's task.
 	w.agentName = label

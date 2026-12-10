@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -134,7 +135,6 @@ func NewAPIServerWithOptions(dataDir string, opts APISocketOptions) (*APIServer,
 	s.mux.HandleFunc("/relay/bind", s.handleRelayBind)
 	s.mux.HandleFunc("/relay/binding", s.handleRelayBinding)
 
-	owned = true
 	return s, nil
 }
 

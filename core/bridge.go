@@ -45,6 +45,7 @@ type BridgeServer struct {
 	lifecycleMu       sync.Mutex // serializes binding and shutdown
 	activeConnections atomic.Int32
 	connections       map[*websocket.Conn]struct{}
+	connWG            sync.WaitGroup
 	stopping          bool
 	serveDone         <-chan struct{} // guarded by lifecycleMu
 }
@@ -344,6 +345,7 @@ func (bs *BridgeServer) Stop() {
 		bs.listening = false
 		bs.stateMu.Unlock()
 	}
+	bs.connWG.Wait()
 }
 
 // ConnectedAdapters returns the names of currently connected adapters.
@@ -851,11 +853,13 @@ func (bs *BridgeServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bs.connections[conn] = struct{}{}
+	bs.connWG.Add(1)
 	bs.mu.Unlock()
 	defer func() {
 		bs.mu.Lock()
 		delete(bs.connections, conn)
 		bs.mu.Unlock()
+		bs.connWG.Done()
 	}()
 
 	slog.Info("bridge: new connection", "remote", conn.RemoteAddr())

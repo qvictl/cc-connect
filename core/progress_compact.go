@@ -109,8 +109,9 @@ const (
 )
 
 type ProgressCardEntry struct {
-	Timestamp  time.Time             `json:"timestamp,omitzero"`
-	ToolCallID string                `json:"tool_call_id,omitempty"`
+	Timestamp       time.Time             `json:"timestamp,omitzero"`
+	ResultTimestamp time.Time             `json:"result_timestamp,omitzero"`
+	ToolCallID      string                `json:"tool_call_id,omitempty"`
 	Input      string                `json:"input,omitempty"`
 	Kind       ProgressCardEntryKind `json:"kind"`
 	Text       string                `json:"text"`
@@ -170,8 +171,9 @@ func BuildProgressCardPayloadV2(items []ProgressCardEntry, truncated bool, agent
 			kind = ProgressEntryInfo
 		}
 		cleaned = append(cleaned, ProgressCardEntry{
-			Timestamp:  item.Timestamp,
-			ToolCallID: item.ToolCallID,
+			Timestamp:       item.Timestamp,
+			ResultTimestamp: item.ResultTimestamp,
+			ToolCallID:      item.ToolCallID,
 			Input:      item.Input,
 			Kind:       kind,
 			Text:       text,
@@ -500,6 +502,7 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 		if item.Timestamp.IsZero() {
 			item.Timestamp = time.Now()
 		}
+		fallback = item.Timestamp.Format("15:04:05") + " · " + fallback
 		w.trackLegacyTool(&item)
 		if item.Kind == ProgressEntryToolUse && item.ToolCallID != "" {
 			if w.pendingTools == nil {
@@ -509,6 +512,7 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 		}
 		if item.Kind == ProgressEntryToolResult && item.ToolCallID != "" {
 			if previous, ok := w.pendingTools[item.ToolCallID]; ok {
+				carryToolOccurrence(&item, previous)
 				item.Input = previous.Text
 				if item.Tool == "" {
 					item.Tool = previous.Tool
@@ -519,6 +523,7 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 		idx := w.matchToolResult(item)
 		if idx >= 0 {
 			previous := w.items[idx]
+			carryToolOccurrence(&item, previous)
 			item.Input = previous.Text
 			if previous.Kind == ProgressEntryToolResult {
 				item.Input = previous.Input
@@ -530,7 +535,7 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 			w.entries[idx] += "\n" + fallback
 		} else {
 			w.items = append(w.items, item)
-			w.entries = append(w.entries, item.Timestamp.Format("15:04:05")+" · "+fallback)
+			w.entries = append(w.entries, fallback)
 		}
 		if w.maxEntries > 0 {
 			if len(w.items) > w.maxEntries {
@@ -803,12 +808,25 @@ func (w *compactProgressWriter) trackLegacyTool(item *ProgressCardEntry) {
 	}
 	if group.pending == 1 && !group.ambiguous && !w.legacyUncertain {
 		item.legacyID = group.last.legacyID
+		carryToolOccurrence(item, group.last)
 		item.Input = group.last.Text
 		item.Tool = group.last.Tool
 	}
 	group.pending--
 	if group.pending == 0 {
 		delete(w.legacyTools, tool)
+	}
+}
+
+// carryToolOccurrence preserves the start and first result times even when the
+// original row has left the visible window or the same result is refreshed.
+func carryToolOccurrence(item *ProgressCardEntry, previous ProgressCardEntry) {
+	if item.ResultTimestamp.IsZero() {
+		item.ResultTimestamp = item.Timestamp
+	}
+	item.Timestamp = previous.Timestamp
+	if !previous.ResultTimestamp.IsZero() {
+		item.ResultTimestamp = previous.ResultTimestamp
 	}
 }
 

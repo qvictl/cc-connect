@@ -57,7 +57,7 @@ func TestMergedSteerUsageSettlement(t *testing.T) {
 			if scenario == "success" {
 				s.handleResponse(rpcResponseEnvelope{ID: id, Result: json.RawMessage(`{"turnId":"old"}`)})
 			} else {
-				s.handleResponse(rpcResponseEnvelope{ID: id, Error: &rpcError{Code: -32000, Message: "steer failed"}})
+				s.handleResponse(rpcResponseEnvelope{ID: id, Error: &rpcError{Code: -32602, Message: "no active turn"}})
 			}
 			err := mergeSteerAwait(t, done)
 			if (err == nil) != (scenario == "success") {

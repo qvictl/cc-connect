@@ -478,6 +478,16 @@ func (as *antigravitySession) readLoop(ctx context.Context, cancel context.Cance
 			if isAgyResponseEvent(event) {
 				hasResponse = true
 			}
+			if event.Type == core.EventError {
+				reportedError = true
+			}
+			if event.Type == core.EventError && result != nil {
+				if pendingResultError == nil {
+					copy := event
+					pendingResultError = &copy
+				}
+				continue
+			}
 			select {
 			case as.events <- event:
 			case <-as.ctx.Done():

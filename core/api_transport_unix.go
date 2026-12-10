@@ -20,7 +20,7 @@ func listenLocalAPIWithOptions(dataDir string, opts APISocketOptions) (apiEndpoi
 	// Keep the lock for the listener lifetime, including stale-socket recovery.
 	lock, err := lockAPISocket(sockPath + ".lock")
 	if err != nil {
-		return apiEndpoint{}, fmt.Errorf("lock API socket: %w", err)
+		return apiEndpoint{}, fmt.Errorf("lock API socket %s: %w", sockPath, err)
 	}
 	owned := false
 	defer func() {

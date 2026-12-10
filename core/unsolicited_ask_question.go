@@ -140,7 +140,7 @@ func (q *unsolicitedQuestions) withdraw() {
 func claimPending(state *interactiveState, pending *pendingPermission) bool {
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.pending != pending {
+	if state.pending != pending || pending.responding {
 		return false
 	}
 	state.pending = nil

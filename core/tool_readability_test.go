@@ -205,7 +205,7 @@ func TestToolReadability_NoIDTrackingSurvivesEvictionAndAmbiguity(t *testing.T) 
 	}
 	appendCall("unique evicted")
 	for i := 0; i < 10; i++ {
-		w.Append("other progress")
+		w.AppendStructured(ProgressCardEntry{Kind: ProgressEntryToolUse, Tool: "Read", Text: "other"}, "other")
 	}
 	appendResult("unique result")
 	last := w.items[len(w.items)-1]

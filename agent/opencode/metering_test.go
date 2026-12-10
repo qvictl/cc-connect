@@ -26,6 +26,7 @@ func TestStepUsageIncludesEveryRequestOnce(t *testing.T) {
 		}
 		s.handleStepFinish(event)
 	}
+	s.sendEventResult()
 	if len(s.events) != 1 {
 		t.Fatalf("got %d terminal events, want one result", len(s.events))
 	}

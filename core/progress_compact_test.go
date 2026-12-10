@@ -500,11 +500,7 @@ func TestCompactProgressWriter_IndependentQuotas_ToolsDoNotEvictThinkingOrUpdate
 		}
 	}
 	for i := 1; i <= 10; i++ {
-		kind := ProgressEntryToolUse
-		if i%2 == 0 {
-			kind = ProgressEntryToolResult
-		}
-		if !w.AppendEvent(kind, fmt.Sprintf("tool-%d", i), "Bash", "") {
+		if !w.AppendEvent(ProgressEntryToolUse, fmt.Sprintf("tool-%d", i), "Bash", "") {
 			t.Fatalf("append tool %d failed", i)
 		}
 	}
@@ -525,7 +521,7 @@ func TestCompactProgressWriter_IndependentQuotas_ToolsDoNotEvictThinkingOrUpdate
 	if !w.AppendEvent(ProgressEntryToolUse, "tool-11", "Bash", "") {
 		t.Fatal("append tool-11 failed")
 	}
-	if !w.AppendEvent(ProgressEntryToolResult, "tool-12", "Bash", "") {
+	if !w.AppendEvent(ProgressEntryToolUse, "tool-12", "Bash", "") {
 		t.Fatal("append tool-12 failed")
 	}
 

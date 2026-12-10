@@ -416,6 +416,25 @@ func TestProcessInteractiveEvents_NarrationQuietKeepsQuietPath(t *testing.T) {
 	}
 }
 
+func stripRichStepTimestamp(lines []string) []string {
+	out := make([]string, len(lines))
+	for i, s := range lines {
+		for {
+			idx := strings.Index(s, "step={Timestamp:")
+			if idx < 0 {
+				break
+			}
+			end := strings.Index(s[idx:], " ToolCallID:")
+			if end < 0 {
+				break
+			}
+			s = s[:idx+len("step={")] + s[idx+end+1:]
+		}
+		out[i] = s
+	}
+	return out
+}
+
 // card_mode = "rich" keeps its own path under narration "progress": the
 // narration stays in the rich card and no progress card is drawn.
 func TestProcessInteractiveEvents_NarrationRichKeepsRichPath(t *testing.T) {
@@ -430,7 +449,7 @@ func TestProcessInteractiveEvents_NarrationRichKeepsRichPath(t *testing.T) {
 		p := newProgressCardPlatform()
 		e := newNarrationEngineWith(t, p, DisplayCfg{Mode: "full", CardMode: "rich", ThinkingMessages: true, ToolMessages: true, Narration: narration})
 		runNarrationTurn(t, e, p, "test:narration-rich-"+narration, events...)
-		return visibleOutput(p)
+		return stripRichStepTimestamp(visibleOutput(p))
 	}
 	progress := run(narrationProgress)
 	if !strings.Contains(strings.Join(progress, "\n"), "Let me check.") {

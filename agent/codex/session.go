@@ -698,7 +698,7 @@ func (cs *codexSession) handleItemStarted(raw map[string]any) {
 	callID, _ := item["id"].(string)
 	slog.Debug("codexSession: item.started", "item_type", itemType)
 	if itemType == "collab_tool_call" {
-		cs.flushPendingAsThinking()
+		cs.flushPendingAsCommentary()
 		cs.handleCollabItem(item)
 		return
 	}

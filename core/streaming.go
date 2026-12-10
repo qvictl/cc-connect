@@ -74,8 +74,9 @@ const (
 
 // ToolStep is one summarized progress row shown in rich progress cards.
 type ToolStep struct {
-	Timestamp  time.Time    // time when this progress row was first observed
-	ToolCallID string
+	Timestamp       time.Time    // time when this progress row was first observed
+	ResultTimestamp time.Time    // time when this tool step finished
+	ToolCallID      string
 	Kind       ToolStepKind // progress row kind; empty means tool for backward compatibility
 	Name       string       // tool name (e.g. "Bash", "Edit")
 	Summary    string       // human-readable summary shown in the card
