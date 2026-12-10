@@ -1,0 +1,175 @@
+name: Packages
+
+# Build .deb (Ubuntu 26.04.1 Server) and .rpm (Fedora 43) packages for the
+# fork's dev branch, smoke-test them inside ubuntu:26.04 and fedora:43
+# containers, and publish them as workflow artifacts and a pre-release.
+
+on:
+  push:
+    branches: [dev]
+    tags: ["v*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: deb (Ubuntu 26.04) + rpm (Fedora 43)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build web assets
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Package version
+        id: ver
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "release" ]; then
+            version="${{ github.event.release.tag_name }}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            version="${{ github.ref_name }}"
+          else
+            commit_date="$(git log -1 --format=%cd --date=format:%Y%m%d)"
+            short_sha="$(git rev-parse --short HEAD)"
+            version="0.0.0~dev.${commit_date}.${short_sha}"
+          fi
+          version="${version#v}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "packaging ${version}"
+
+      - name: Build static binary
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/pkg/usr/bin
+          CGO_ENABLED=0 go build -tags goolm -trimpath \
+            -ldflags "-s -w -X main.version=${VERSION} -X main.commit=$(git rev-parse --short HEAD) -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -o dist/pkg/usr/bin/cc-connect ./cmd/cc-connect
+          dist/pkg/usr/bin/cc-connect --version
+
+      - name: Install nfpm
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.1
+
+      - name: Build deb and rpm
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          gopath="$(go env GOPATH)"
+          export PATH="${gopath}/bin:${PATH}"
+          export NFPM_ARCH=amd64
+          nfpm package --config packaging/nfpm.yaml --packager deb --target "dist/cc-connect_${VERSION}_amd64.deb"
+          nfpm package --config packaging/nfpm.yaml --packager rpm --target "dist/cc-connect-${VERSION}.x86_64.rpm"
+          (cd dist && sha256sum cc-connect_*.deb cc-connect-*.rpm > SHA256SUMS)
+          ls -lh dist
+
+      - name: Smoke test deb on Ubuntu 26.04
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:26.04 bash -euo pipefail -c '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates /dist/cc-connect_*.deb >/dev/null
+            command -v cc-connect
+            cc-connect --version
+            dpkg -l cc-connect | grep ^ii'
+
+      - name: Smoke test rpm on Fedora 43
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/dist:/dist:ro" fedora:43 bash -euo pipefail -c '
+            dnf install -y -q /dist/cc-connect-*.rpm
+            command -v cc-connect
+            cc-connect --version
+            rpm -q cc-connect'
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Attach packages to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/*.deb dist/*.rpm dist/SHA256SUMS --clobber
+
+      - name: Publish rolling dev pre-release
+        if: github.event_name != 'release' && (github.ref_name == 'dev' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          base_ref="origin/main"
+          if ! git rev-parse --verify "${base_ref}" >/dev/null 2>&1; then
+            base_ref="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+          fi
+          {
+            echo "Automated \`dev\` build from \`${GITHUB_SHA::12}\`."
+            echo
+            echo "- Ubuntu 26.04.1 Server (\`amd64\`): \`cc-connect_${VERSION}_amd64.deb\`"
+            echo "- Fedora 43 (\`x86_64\`): \`cc-connect-${VERSION}.x86_64.rpm\`"
+            echo
+            echo "### Included Upstream PRs"
+            git log --reverse --format='- %s' "${base_ref}..HEAD" \
+              --grep='^Upstream-PR:' | head -n 200 || true
+          } > dist/RELEASE_NOTES.md
+
+          git tag -f dev-latest "${GITHUB_SHA}"
+          git push -f origin refs/tags/dev-latest
+
+          if gh release view dev-latest >/dev/null 2>&1; then
+            gh release view dev-latest --json assets -q '.assets[].name' \
+              | xargs -r -I{} gh release delete-asset dev-latest "{}" -y
+            gh release edit dev-latest \
+              --target "${GITHUB_SHA}" \
+              --title "dev-latest (${VERSION})" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --prerelease
+            gh release upload dev-latest dist/*.deb dist/*.rpm dist/SHA256SUMS --clobber
+          else
+            gh release create dev-latest \
+              --target "${GITHUB_SHA}" \
+              --title "dev-latest (${VERSION})" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --prerelease \
+              dist/*.deb dist/*.rpm dist/SHA256SUMS
+          fi
